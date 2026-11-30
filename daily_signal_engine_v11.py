@@ -315,17 +315,17 @@ def apply_dual_vwap_gate(
 
     if agreed:
         if rolling_dir == signal_bias:
-            adjusted_prob = min(1.0, base_prob * 1.12)
+            adjusted_prob = float(np.clip(base_prob * 1.15, -1.0, 1.0))
             reason = f"dual_vwap_agreement_boost_{rolling_dir.lower()}"
         else:
-            adjusted_prob = base_prob * 0.70
+            adjusted_prob = base_prob * 0.50
             reason = "dual_vwap_agreement_against_signal"
     else:
         if session_dir != signal_bias:
-            adjusted_prob = base_prob * 0.80
+            adjusted_prob = base_prob * 0.70
             reason = "session_vwap_divergence_penalty"
         else:
-            adjusted_prob = min(1.0, base_prob * 1.05)
+            adjusted_prob = float(np.clip(base_prob * 1.05, -1.0, 1.0))
             reason = "session_vwap_aligned_rolling_divergence"
 
     return adjusted_prob, True, reason
@@ -764,10 +764,10 @@ SNAPSHOTS = {
 
 # 🔥 MULTI-INDEX HIGH-WIN-RATE CONFIGURATION
 INDICES = {
-    "NIFTY"    : {"token": "26000",  "exchange": "NSE", "label": "Nifty 50",   "emoji": "🔵", "strike_gap": 50,  "lot": 65, "min_prob": 0.60},
-    "BANKNIFTY": {"token": "26009",  "exchange": "NSE", "label": "Bank Nifty", "emoji": "🟠", "strike_gap": 100, "lot": 30, "min_prob": 0.68},
-    "FINNIFTY" : {"token": "26037",  "exchange": "NSE", "label": "Fin Nifty",  "emoji": "💜", "strike_gap": 50,  "lot": 60, "min_prob": 0.62},
-    "SENSEX"   : {"token": "999901", "exchange": "BSE", "label": "Sensex",     "emoji": "🔴", "strike_gap": 100, "lot": 20, "min_prob": 0.68},
+    "NIFTY"    : {"token": "26000",  "exchange": "NSE", "label": "Nifty 50",   "emoji": "🔵", "strike_gap": 50,  "lot": 65, "min_prob": 0.75},
+    "BANKNIFTY": {"token": "26009",  "exchange": "NSE", "label": "Bank Nifty", "emoji": "🟠", "strike_gap": 100, "lot": 30, "min_prob": 0.75},
+    "FINNIFTY" : {"token": "26037",  "exchange": "NSE", "label": "Fin Nifty",  "emoji": "💜", "strike_gap": 50,  "lot": 60, "min_prob": 0.75},
+    "SENSEX"   : {"token": "999901", "exchange": "BSE", "label": "Sensex",     "emoji": "🔴", "strike_gap": 100, "lot": 20, "min_prob": 0.75},
 }
 
 MOONBAG_PREMIUM_SL_STEP = {
@@ -823,16 +823,34 @@ def _vix_sl_multiplier(vix: float) -> float:
 def _afternoon_prob_threshold() -> float:
     """
     Raises the conviction bar in the afternoon to suppress noise trades.
-      09:20–12:59 → 0.55 (new base normal)
-      13:00–13:59 → 0.60 (afternoon slowdown)
-      14:00–14:29 → 0.65 (late day chop guard)
-      14:30–15:00 → 0.70 (extreme high bar, scalp blocked)
+      09:20–12:59 → 0.75 (base normal)
+      13:00–13:59 → 0.78 (afternoon slowdown)
+      14:00–14:29 → 0.82 (late day chop guard)
+      14:30–15:00 → 0.85 (extreme high bar, scalp blocked)
     """
     now_h = _ist_now().hour + _ist_now().minute / 60
-    if   now_h >= 14.50: return 0.70
-    elif now_h >= 14.00: return 0.65
-    elif now_h >= 13.00: return 0.60
-    return 0.55  # <-- Matches your new SNIPER_MIN_PROB
+    if   now_h >= 14.50: return 0.85
+    elif now_h >= 14.00: return 0.82
+    elif now_h >= 13.00: return 0.78
+    return 0.75
+
+def _effective_prob_threshold(index_key: str, is_live: bool = False) -> float:
+    base = float(INDICES.get(index_key, {}).get("min_prob", 0.75))
+    now_h = _ist_now().hour + _ist_now().minute / 60
+
+    if 9.58 <= now_h <= 10.25:   # 09:35–10:15 opening volatility guard
+        thresh = 0.80
+    elif now_h >= 14.25:         # 14:15+ late day chop
+        thresh = base + 0.07     # 0.82
+    elif now_h >= 13.50:         # 13:30–14:14 afternoon
+        thresh = base + 0.03     # 0.78
+    else:
+        thresh = base            # 0.75 mid-morning
+
+    if is_live:
+        thresh = max(LIVE_SCAN_PROB_THRESHOLD, thresh + 0.03)
+
+    return round(min(0.90, thresh), 3)
 
 
 # ── Intraday hard cutoffs ─────────────────────────────────────────────────────
@@ -841,7 +859,7 @@ NO_NEW_SNIPER_HM   = "14:35"   # no new snipers after 2:30 PM
 INTRADAY_CUTOFF_HM = "15:00"   # HARD BLOCK — NO new signals of any kind
 
 # ── Strategy thresholds ────────────────────────────────────────────────────────
-SNIPER_MIN_PROB     = 0.55
+SNIPER_MIN_PROB     = 0.75
 SCALP_MIN_PROB      = 0.35
 CHOP_PROB_CEILING   = 0.30
 SWING_MIN_SCORE     = 4
@@ -851,7 +869,7 @@ SWING_NO_TRAIL      = 99999   # sentinel: swing trades do not use trailing SL
 BREAKOUT_LOOKBACK   = 25
 
 # ── v10/v11: Live continuous scan ─────────────────────────────────────────────
-LIVE_SCAN_PROB_THRESHOLD = 0.65   # <-- Raised to 0.65 to stay stricter than the new 0.55 base
+LIVE_SCAN_PROB_THRESHOLD = 0.80   # <-- Raised to 0.65 to stay stricter than the new 0.55 base
 LIVE_SCAN_INTERVAL_SEC   = 300    # check every 5 minutes
 LIVE_SNAPSHOT_MAX_AGE_S  = max(1, int(os.getenv("LIVE_SNAPSHOT_MAX_AGE_SECONDS", "120")))  # paper validation: 120s
 
@@ -951,29 +969,6 @@ async def _async_tq_worker():
 def _is_valid_entry_window(now_hm: str) -> bool:
     """Matches Prime Window 1 (09:36-10:46) and Prime Window 2 (13:36-14:31)."""
     return ("09:35" <= now_hm <= "11:05") or ("13:36" <= now_hm <= "14:35")
-
-def _effective_prob_threshold(index_key: str, is_live: bool = False) -> float:
-    """
-    Applies time-of-day and live-scan conviction bumps on top of each index's base min_prob.
-      Morning   (09:30–13:29): base (NIFTY 0.60, FINNIFTY 0.62, BNF/SENSEX 0.68)
-      Afternoon (13:30–14:14): base + 0.03
-      Late day  (14:15–14:35): base + 0.07
-      Live 5-min ticks       : +0.03 stricter (floor at LIVE_SCAN_PROB_THRESHOLD)
-    """
-    base = float(INDICES.get(index_key, {}).get("min_prob", 0.60))
-    now_h = _ist_now().hour + _ist_now().minute / 60
-
-    if now_h >= 14.25:       # 14:15+
-        thresh = base + 0.07
-    elif now_h >= 13.50:     # 13:30–14:14
-        thresh = base + 0.03
-    else:
-        thresh = base
-
-    if is_live:
-        thresh = max(LIVE_SCAN_PROB_THRESHOLD, thresh + 0.03)
-
-    return round(min(0.85, thresh), 3)
 
 def _tq_runner():
     asyncio.run(_async_tq_worker())
@@ -2757,10 +2752,14 @@ class TechnicalBrain:
         ma20 = float(c.rolling(20).mean().iloc[-1])
         slope = (c.iloc[-1] - c.iloc[-10]) / max(c.iloc[-10], 1) * 100
 
-        pcr_bull = pcr > 1.2
-        pcr_bear = pcr < 0.8
-        gex_bull = gex > 0
-        gex_bear = gex < 0
+        # Lines 2760–2763: Tighten PCR extremes & separate GEX into regime flags
+        # Gate institutional flags by freshness BEFORE RSI fade & scoring
+        age_s = snap.get("_age_s", 0)
+        inst_fresh = (age_s <= 300)
+        pcr_bull = inst_fresh and (pcr > 1.3)
+        pcr_bear = inst_fresh and (pcr < 0.7)
+        gex_positive = inst_fresh and (gex > 0)   # Pinning / chop regime
+        gex_negative = inst_fresh and (gex < 0)   # Accelerating / trend regime
 
         # ── v9/v10/v11: Volume surge — bypass for flat/fake volume data ──────
         vol_series = candles.get("volume", pd.Series([1]*len(c))).astype(float).replace(0, 1)
@@ -2779,24 +2778,26 @@ class TechnicalBrain:
         bear_candle = last_close < last_open
 
         # ── Probability score ─────────────────────────────────────────────────
+        # Lines 2782–2801: Rebalanced directional scoring
         score = 0.0
-        score += 0.6 if macd_h > 0 else -0.6
-        score += 0.5 if ma5 > ma20  else -0.5
-        if   rsi > 58: score += 0.3
-        elif rsi < 42: score -= 0.3
-        if   rsi > 75: score -= 0.2
-        elif rsi < 25: score += 0.2
-        score += 0.2 if bb_pos > 0.6 else (-0.2 if bb_pos < 0.4 else 0)
-        score += 0.2 if vwap_dist > 0 else -0.2
+        score += 0.60 if macd_h > 0 else -0.60
+        score += 0.50 if ma5 > ma20  else -0.50
+        if   rsi > 58: score += 0.30
+        elif rsi < 42: score -= 0.30
 
-        # 🔧 v11: INSTITUTIONAL DATA STALENESS GUARD
+        # Exhaustion fade ONLY when trapped in +GEX chop or extreme PCR
+        if   rsi > 75 and (gex_positive or pcr_bear): score -= 0.20
+        elif rsi < 25 and (gex_positive or pcr_bull): score += 0.20
+
+        score += 0.20 if bb_pos > 0.6 else (-0.20 if bb_pos < 0.4 else 0)
+        score += 0.40 if vwap_dist > 0 else -0.40   # <-- Increased from 0.20 to 0.40
+
         age_s = snap.get("_age_s", 0)
-        if age_s <= 300:  # 5 minutes
-            # PCR and GEX doubled — institutional data properly weighted
-            if pcr_bull: score += 0.30
-            if pcr_bear: score -= 0.30
-            if gex_bull: score += 0.20
-            if gex_bear: score -= 0.20
+        if age_s <= 300:
+            # PCR reduced from 0.30 -> 0.10 (secondary context only)
+            if pcr_bull: score += 0.10
+            if pcr_bear: score -= 0.10
+            # GEX REMOVED from directional score (applied as volatility multiplier below)
         else:
             _log.warning(f"Institutional data (PCR/GEX) > 5m old ({age_s:.0f}s). Skipping weighting.")
 
@@ -2812,7 +2813,7 @@ class TechnicalBrain:
         shadow_valid = bool(vwap_shadow.get("valid"))
 
         old_vwap_component = (
-            0.2 if vwap_dist > 0 else -0.2
+            0.4 if vwap_dist > 0 else -0.4
         )
 
         shadow_probability = None
@@ -2824,7 +2825,7 @@ class TechnicalBrain:
             session_distance = float(vwap_shadow["distance"])
 
             new_vwap_component = (
-                0.2 if session_distance > 0 else -0.2
+                0.4 if session_distance > 0 else -0.4
             )
 
             # Replace the existing VWAP contribution hypothetically.
@@ -2835,19 +2836,18 @@ class TechnicalBrain:
                 + new_vwap_component
             )
 
+        # Shadow-only VIX cut (live VIX cut is applied LAST after Dual-VWAP & GEX)
         if vix > 28:
-            score *= 0.60
             if shadow_score is not None:
                 shadow_score *= 0.60
         elif vix > 20:
-            score *= 0.75
             if shadow_score is not None:
                 shadow_score *= 0.75
 
         if shadow_score is not None:
 
             shadow_probability = float(
-                np.clip(shadow_score / 1.6, -1.0, 1.0)
+                np.clip(shadow_score / 2.1, -1.0, 1.0)
             )
 
             shadow_is_chop = (
@@ -2866,13 +2866,14 @@ class TechnicalBrain:
 
         # Divisor = dominant indicator max (MACD 0.6 + MA 0.5 + RSI 0.3) = 1.4, rounded to 1.6
         # for headroom. Scores above 1.6 clip to 1.0 (extreme confluence = max conviction).
-        _PROB_NORM = 1.6
+        # Divisor calibrated to true directional max (~2.1 after VWAP weight=0.40)
+        _PROB_NORM = 2.1
         base_prob    = float(np.clip(score / _PROB_NORM, -1.0, 1.0))
         
         # Run Dual-Anchor VWAP Gate with Futures Basis Distance
         raw_direction = "CE" if base_prob > 0 else "PE"
         session_vwap_val = vwap_shadow.get("vwap") if shadow_valid else None
-        session_distance_val = vwap_shadow.get("distance") if shadow_valid else None # <-- ADD THIS
+        session_distance_val = vwap_shadow.get("distance") if shadow_valid else None
         valid_bars_val = vwap_shadow.get("valid_bar_count", 20) if shadow_valid else 0
 
         prob, _, vwap_gate_reason = apply_dual_vwap_gate(
@@ -2880,10 +2881,34 @@ class TechnicalBrain:
             spot_price=spot,
             rolling_vwap=rolling_vwap,
             session_vwap=session_vwap_val,
-            session_distance=session_distance_val, # <-- ADD THIS
+            session_distance=session_distance_val,
             base_prob=base_prob,
             futures_valid_bars=valid_bars_val
         )
+
+        # Apply GEX as a compression-aware volatility regime multiplier (CE & PE symmetric)
+        if inst_fresh:
+            if gex_positive:
+                if bb_w < 0.0035 or abs(float(slope)) < 0.18:
+                    # +GEX pinned chop: compressed/flat range -> heavy 28% cut blocks chop fakeouts
+                    prob = prob * 0.72
+                    vwap_gate_reason += "|gex_pos_chop_dampen"
+                else:
+                    # +GEX grinding trend: real expansion underway -> mild 15% cut allows strong trends
+                    prob = prob * 0.85
+                    vwap_gate_reason += "|gex_pos_dampen"
+            elif gex_negative:
+                # -GEX = dealers amplify moves -> boost directional conviction 10%
+                prob = float(np.clip(prob * 1.10, -1.0, 1.0))
+                vwap_gate_reason += "|gex_neg_boost"
+
+        # Apply VIX volatility dampener LAST so post-norm multipliers cannot undo panic protection
+        if vix > 28:
+            prob = prob * 0.60
+            vwap_gate_reason += "|vix_extreme_cut"
+        elif vix > 20:
+            prob = prob * 0.75
+            vwap_gate_reason += "|vix_high_cut"
         
         result["vwap_gate_reason"] = vwap_gate_reason
         is_chop = bb_w < 0.015 and abs(prob) < CHOP_PROB_CEILING
@@ -4667,6 +4692,7 @@ class TargetMonitor:
                 t2_5_price = float(sig.targets[2]["price"])
                 old_sl = float(sig.sl_price)
                 sig.sl_price = max(old_sl, t2_5_price)
+                sig._last_sl_alert = float(sig.sl_price)
                 sig._moonbag_last_refresh = 0.0
 
                 locked = round((sig.sl_price - sig.entry_premium) * lot * TRADE_LOTS)
@@ -4700,9 +4726,72 @@ class TargetMonitor:
             return
 
         # Moonbag ratcheting logic remains unchanged...
+        # Moonbag runner: live ATR + swing-low + premium-step SL ratcheting
         if sig.moonbag:
-            # (Keep your existing moonbag peak & ATR ratcheting code here)
-            pass
+            prev_peak = float(sig.peak)
+            if curr > sig.peak:
+                sig.peak = float(curr)
+            peak_grew = sig.peak > prev_peak
+
+            # Refresh option OHLCV ATR(14) & confirmed swing low every 30s
+            # (runs immediately on tick 1 because _moonbag_last_refresh starts at 0.0)
+            if (now_ts - sig._moonbag_last_refresh) >= 30.0:
+                atr_val, swing_val, candle_ts = self._load_moonbag_atr_swing(sig)
+                sig._moonbag_last_refresh = now_ts
+                if candle_ts is not None:
+                    sig.moonbag_last_candle_ts = candle_ts
+                if atr_val is not None:
+                    sig.moonbag_atr = atr_val
+                if swing_val is not None:
+                    sig.moonbag_swing_low = swing_val
+
+            old_sl = float(sig.sl_price)
+            sl_moved = sig.ratchet_sl(
+                curr,
+                atr=sig.moonbag_atr,
+                swing_low=sig.moonbag_swing_low,
+            )
+
+            # Premium-step fallback ratchet (protects gains even if option ATR candles are warming up)
+            step = float(MOONBAG_PREMIUM_SL_STEP.get(sig.index_key, 25.0))
+            if (sig.peak - float(sig.moonbag_last_sl_trigger_premium)) >= step:
+                step_sl = round(sig.peak - step, 1)
+                if step_sl > sig.sl_price:
+                    sig.sl_price = step_sl
+                    sl_moved = True
+                sig.moonbag_last_sl_trigger_premium = float(sig.peak)
+
+            if sl_moved:
+                if SIGNAL_STATE_PG_ENABLED and not sig.is_free_signal:
+                    from trading_live.signal_state import save_signal_state
+                    save_signal_state(sig)
+                if not sig.is_free_signal:
+                    from trading_live.engine_hooks import sync_engine_stop
+                    sync_engine_stop(sig)
+
+                min_alert_step = max(5.0, round(step * 0.25, 1))
+                if not sig.is_free_signal and (sig.sl_price - float(sig._last_sl_alert)) >= min_alert_step:
+                    sig._last_sl_alert = float(sig.sl_price)
+                    trade_lots = _display_trade_lots(sig.index_key)
+                    locked_profit = round((sig.sl_price - sig.entry_premium) * lot * trade_lots)
+                    _to_vip(
+                        f"🚀 <b>TRAIL SL (MOONBAG RATCHET) — {cfg['label']}</b>\n"
+                        f"━━━━━━━━━━━━━━━━━━━━━━━\n"
+                        f"{'🟢' if sig.direction == 'CE' else '🔴'} <b>{sig.strike} {sig.direction} | Expiry {expiry}</b>\n"
+                        f"📈 Peak : <b>₹{sig.peak:.1f}</b> | Now : <b>₹{curr:.1f}</b>\n"
+                        f"🔒 <b>SL raised : ₹{old_sl:.1f} → ₹{sig.sl_price:.1f}</b>\n"
+                        f"💰 <b>{trade_lots}-Lot Locked Profit : ₹{locked_profit:,}</b>"
+                    )
+                _log.info(
+                    "Moonbag SL ratcheted for %s: ₹%.1f -> ₹%.1f (peak=₹%.1f atr=%s swing=%s)",
+                    sig.signal_id, old_sl, sig.sl_price, sig.peak,
+                    sig.moonbag_atr, sig.moonbag_swing_low,
+                )
+            elif peak_grew and (now_ts - sig._moonbag_last_peak_persist) >= 15.0:
+                sig._moonbag_last_peak_persist = now_ts
+                if SIGNAL_STATE_PG_ENABLED and not sig.is_free_signal:
+                    from trading_live.signal_state import save_signal_state
+                    save_signal_state(sig)
 
         # 3. STOP LOSS HIT — ATOMIC CLAIM (Prevents Double-Exit Race Condition)
         if curr <= sig.sl_price:
