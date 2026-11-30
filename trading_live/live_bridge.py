@@ -334,6 +334,8 @@ class LiveBridge:
             # only this bot's rows. Manual positions must consume the same
             # concurrent-position allowance.
             position_rows = self.broker.position_book()
+            if position_rows is None:
+                position_rows = []
             net_by_contract = {}
             for row in position_rows:
                 exchange = str(row.get("exchange") or "").upper()
@@ -1529,8 +1531,14 @@ class LiveBridge:
         # Shadow blocks new BUYs only. Existing broker positions still require reconciliation.
         flatten = self.clock().strftime("%H:%M") >= self.cfg.flatten_hhmm
         try:
-            book = {o["order_id"]: o for o in self.broker.orders()}
+            raw_orders = self.broker.orders()
+            if raw_orders is None:
+                raw_orders = []
+            book = {str(o.get("order_id")): o for o in raw_orders if isinstance(o, dict) and o.get("order_id")}
         except BrokerSafetyError as e:
+            if "backoff" in str(e).lower():
+                log.warning("Supervisor order book read deferred (broker backoff): %s", e)
+                return
             self._alert(f"supervisor cannot read order book: {e}", "book", 300)
             return
         for pos in list_active(self.store):
