@@ -330,6 +330,354 @@ def apply_dual_vwap_gate(
 
     return adjusted_prob, True, reason
 
+def apply_price_action_gate(
+    candles: pd.DataFrame,
+    spot: float,
+    direction: str,
+    atr: float,
+    base_prob: float,
+    index_key: str = "",
+    session_vwap: Optional[float] = None,
+    rolling_vwap: Optional[float] = None,
+    gex_positive: bool = False,
+) -> tuple[float, dict]:
+    """
+    Soft 5-pillar + 4-setup Price Action scoring gate.
+    Scales conviction up/down instead of hard-blocking on any single filter:
+      Pillars:
+        1. Candle body & rejection wick quality
+        2. 15-min Opening Range (ORH/ORL) & 20-bar structural location
+        3. Market structure (HH/HL vs LH/LL)
+        4. Time-aware intraday range-exhaustion cap
+        5. Pullback / chase extension vs EMA(20)
+      Setup bonuses / trap protection:
+        - Session VWAP Pullback & Rejection
+        - 15-Min ORB + Shallow Retest
+        - Liquidity Sweep / Failed Breakout (penalizes chasing traps, rewards fades)
+        - Tight Compression Breakout
+    """
+    truthy = {"1", "true", "yes", "on"}
+    if os.getenv("PRICE_ACTION_GATE_ENABLED", "true").strip().lower() not in truthy:
+        return base_prob, {
+            "enabled": False,
+            "mult": 1.0,
+            "extended": False,
+            "setup": None,
+            "orh": None,
+            "orl": None,
+            "tags": ["pa_disabled"],
+        }
+
+    if (
+        candles is None
+        or candles.empty
+        or len(candles) < 20
+        or not math.isfinite(float(spot))
+        or float(spot) <= 0
+    ):
+        return base_prob, {
+            "enabled": True,
+            "mult": 1.0,
+            "extended": False,
+            "setup": None,
+            "orh": None,
+            "orl": None,
+            "tags": ["pa_insufficient_bars"],
+        }
+
+    min_mult = float(os.getenv("PRICE_ACTION_MIN_MULT", "0.65"))
+    max_mult = float(os.getenv("PRICE_ACTION_MAX_MULT", "1.15"))
+    ema_period = max(5, int(os.getenv("PRICE_ACTION_EMA_PERIOD", "20")))
+
+    mult = 1.0
+    tags: list[str] = []
+    extended = False
+    setup: Optional[str] = None
+
+    spot = float(spot)
+    o = candles["open"].astype(float)
+    h = candles["high"].astype(float)
+    lo = candles["low"].astype(float)
+    c = candles["close"].astype(float)
+    atr_safe = max(float(atr) if math.isfinite(float(atr)) else 0.0, spot * 0.0005, 1.0)
+
+    # Prefer genuine active-futures volume when joined; else fall back to bar volume.
+    if "futures_volume" in candles.columns and candles["futures_volume"].notna().sum() >= 20:
+        vol_series = pd.to_numeric(candles["futures_volume"], errors="coerce").fillna(0.0)
+    elif "volume" in candles.columns:
+        vol_series = pd.to_numeric(candles["volume"], errors="coerce").fillna(0.0)
+    else:
+        vol_series = pd.Series([0.0] * len(c), index=c.index)
+
+    has_real_volume = float(vol_series.max()) > float(vol_series.min()) and float(vol_series.tail(20).mean()) > 0
+    vol_ratio = (
+        float(vol_series.iloc[-1]) / float(vol_series.tail(20).mean())
+        if has_real_volume
+        else 1.0
+    )
+
+    # ── Pillar 1: Candle Body & Rejection Wick (latest closed bar) ────────────
+    last_o, last_h, last_l, last_c = (
+        float(o.iloc[-1]),
+        float(h.iloc[-1]),
+        float(lo.iloc[-1]),
+        float(c.iloc[-1]),
+    )
+    rng = last_h - last_l
+    body_ratio = abs(last_c - last_o) / rng if rng > 0 else 0.0
+    upper_wick = (last_h - max(last_o, last_c)) / rng if rng > 0 else 0.0
+    lower_wick = (min(last_o, last_c) - last_l) / rng if rng > 0 else 0.0
+    aligned_candle = (last_c > last_o) if direction == "CE" else (last_c < last_o)
+    reject_wick = upper_wick if direction == "CE" else lower_wick
+
+    strong_aligned_bar = aligned_candle and body_ratio >= 0.45 and reject_wick <= 0.30
+    if rng > 0:
+        if strong_aligned_bar:
+            mult *= 1.04
+            tags.append("pa_candle_ok")
+        elif reject_wick >= 0.50:
+            mult *= 0.88          # was 0.90
+            tags.append("pa_wick_reject")
+        elif not aligned_candle:
+            mult *= 0.92          # was 0.95
+            tags.append("pa_counter_candle")
+
+    # ── Pillar 2: 15-Min Opening Range (ORH/ORL) & 20-Bar Structural Levels ───
+    session_df = candles
+    now_ist = _ist_now()
+    if "timestamp" in candles.columns:
+        ts = pd.to_datetime(candles["timestamp"], errors="coerce", utc=True)
+        valid_ts = ts.notna()
+        if valid_ts.any():
+            ts_ist = ts[valid_ts].dt.tz_convert(IST)
+            today_mask = ts_ist.dt.date == now_ist.date()
+            if today_mask.sum() >= 5:
+                session_df = candles.loc[valid_ts].loc[today_mask]
+                ts_today = ts_ist.loc[today_mask]
+                or_mask = (ts_today.dt.hour * 60 + ts_today.dt.minute) <= (9 * 60 + 30)
+                or_df = (
+                    session_df.loc[or_mask]
+                    if or_mask.sum() >= 2
+                    else session_df.iloc[:min(5, len(session_df))]
+                )
+            else:
+                or_df = candles.iloc[:min(5, len(candles))]
+        else:
+            or_df = candles.iloc[:min(5, len(candles))]
+    else:
+        or_df = candles.iloc[:min(5, len(candles))]
+
+    orh = float(or_df["high"].astype(float).max())
+    orl = float(or_df["low"].astype(float).min())
+    prior_20_high = float(h.iloc[-21:-1].max()) if len(h) >= 21 else float(h.iloc[:-1].max())
+    prior_20_low = float(lo.iloc[-21:-1].min()) if len(lo) >= 21 else float(lo.iloc[:-1].min())
+    prior_20_close_high = float(c.iloc[-21:-1].max()) if len(c) >= 21 else float(c.iloc[:-1].max())
+    prior_20_close_low = float(c.iloc[-21:-1].min()) if len(c) >= 21 else float(c.iloc[:-1].min())
+    
+    broke_20_level = False
+    if direction == "CE":
+        broke_20_level = (last_c >= prior_20_high) or (aligned_candle and last_c > prior_20_close_high)
+        if spot > orh and broke_20_level:
+            mult *= 1.05
+            tags.append("pa_breakout_high")
+        elif orl <= spot <= orh and not (aligned_candle and body_ratio >= 0.50):
+            mult *= 0.92
+            tags.append("pa_inside_or")
+    else:
+        broke_20_level = (last_c <= prior_20_low) or (aligned_candle and last_c < prior_20_close_low)
+        if spot < orl and broke_20_level:
+            mult *= 1.05
+            tags.append("pa_breakout_low")
+        elif orl <= spot <= orh and not (aligned_candle and body_ratio >= 0.50):
+            mult *= 0.92
+            tags.append("pa_inside_or")
+
+    # Active directional expansion (not a stalling/wick-rejected bar)
+    is_clean_breakout = aligned_candle and reject_wick < 0.45 and broke_20_level
+
+    # ── Pillar 3: Market Structure (HH/HL vs LH/LL across last 20 bars) ───────
+    recent_h, prev_h = float(h.iloc[-10:].max()), float(h.iloc[-20:-10].max())
+    recent_l, prev_l = float(lo.iloc[-10:].min()), float(lo.iloc[-20:-10].min())
+    short_choch_bull = aligned_candle and len(h) >= 6 and last_c > float(h.iloc[-6:-1].max())
+    short_choch_bear = aligned_candle and len(lo) >= 6 and last_c < float(lo.iloc[-6:-1].min())
+
+    if direction == "CE":
+        if recent_h > prev_h and recent_l >= prev_l:
+            mult *= 1.03
+            tags.append("pa_hh_hl")
+        elif recent_h < prev_h and recent_l < prev_l and not short_choch_bull:
+            mult *= 0.90
+            tags.append("pa_against_lh_ll")
+    else:
+        if recent_l < prev_l and recent_h <= prev_h:
+            mult *= 1.03
+            tags.append("pa_lh_ll")
+        elif recent_l > prev_l and recent_h > prev_h and not short_choch_bear:
+            mult *= 0.90
+            tags.append("pa_against_hh_hl")
+
+    # ── Pillar 4: Time-Aware Intraday Range-Exhaustion Cap ────────────────────
+    # Heavy dampening applies to stalling/chasing bars (e.g. afternoon bottom chop).
+    # Active clean breakouts keep conviction (allowing 0DTE/trends) but set extended=True
+    # so StrategyEngine.sniper() tightens SL and triggers breakeven trail earlier.
+    day_open = float(session_df["open"].astype(float).iloc[0])
+    if day_open > 0:
+        signed_move_pct = ((spot - day_open) / day_open) * 100.0
+        chasing_move_pct = signed_move_pct if direction == "CE" else -signed_move_pct
+        now_h = now_ist.hour + now_ist.minute / 60.0
+        base_cap = 1.05 if index_key in {"BANKNIFTY", "FINNIFTY"} else 0.85
+
+        if now_h >= 13.0 and chasing_move_pct >= (base_cap * 1.40):
+            extended = True
+            if is_clean_breakout:
+                mult *= 0.96
+                tags.append(f"pa_pm_ext_breakout({chasing_move_pct:.2f}%)")
+            else:
+                mult *= 0.80
+                tags.append(f"pa_pm_extreme_ext({chasing_move_pct:.2f}%)")
+        elif now_h >= 13.0 and chasing_move_pct >= base_cap:
+            extended = True
+            if is_clean_breakout:
+                mult *= 0.97
+                tags.append(f"pa_pm_ext_breakout({chasing_move_pct:.2f}%)")
+            else:
+                mult *= 0.85
+                tags.append(f"pa_pm_exhausted({chasing_move_pct:.2f}%)")
+        elif chasing_move_pct >= (base_cap * 1.65):
+            extended = True
+            if not is_clean_breakout:
+                mult *= 0.88
+                tags.append(f"pa_day_exhausted({chasing_move_pct:.2f}%)")
+            else:
+                tags.append(f"pa_day_ext_breakout({chasing_move_pct:.2f}%)")
+
+    # ── Pillar 5: Pullback / Spike-Chase Extension vs EMA ─────────────────────
+    ema_val = float(c.ewm(span=ema_period, adjust=False).mean().iloc[-1])
+    signed_ema_atr = ((spot - ema_val) if direction == "CE" else (ema_val - spot)) / atr_safe
+    if 0.0 <= signed_ema_atr <= 1.5:
+        mult *= 1.03
+        tags.append("pa_healthy_pullback")
+    elif signed_ema_atr > 2.2:
+        extended = True
+        if not is_clean_breakout:
+            mult *= 0.90
+            tags.append(f"pa_ema_chase({signed_ema_atr:.1f}atr)")
+        else:
+            tags.append(f"pa_ema_extended({signed_ema_atr:.1f}atr)")
+
+    # ── Archetype Setup 1: Session VWAP Pullback & Rejection ──────────────────
+    vwap_ref = None
+    if session_vwap is not None and math.isfinite(float(session_vwap)) and float(session_vwap) > 0:
+        vwap_ref = float(session_vwap)
+    elif rolling_vwap is not None and math.isfinite(float(rolling_vwap)) and float(rolling_vwap) > 0:
+        vwap_ref = float(rolling_vwap)
+
+    if vwap_ref is not None and aligned_candle and body_ratio >= 0.45:
+        tol = 0.35 * atr_safe
+        vol_ok = (not has_real_volume) or (vol_ratio >= 1.2)
+        if direction == "CE":
+            pulled_to_vwap = float(lo.iloc[-3:].min()) <= (vwap_ref + tol) and float(c.iloc[-3:].min()) >= (vwap_ref - tol)
+            rejected_away = last_c > vwap_ref and reject_wick <= 0.30
+        else:
+            pulled_to_vwap = float(h.iloc[-3:].max()) >= (vwap_ref - tol) and float(c.iloc[-3:].max()) <= (vwap_ref + tol)
+            rejected_away = last_c < vwap_ref and reject_wick <= 0.30
+
+        if pulled_to_vwap and rejected_away and vol_ok:
+            mult *= 1.06
+            setup = "VWAP_PULLBACK"
+            tags.append("pa_setup_vwap_pullback")
+
+    # ── Archetype Setup 2: 15-Min ORB + Shallow Retest ────────────────────────
+    if len(c) >= 8 and aligned_candle and body_ratio >= 0.45:
+        retest_tol = 0.35 * atr_safe
+        prev_window_c = c.iloc[-7:-1]
+        prev_window_l = lo.iloc[-4:]
+        prev_window_h = h.iloc[-4:]
+        if direction == "CE":
+            broke_out = (prev_window_c > orh).any()
+            retested = float(prev_window_l.min()) <= (orh + retest_tol) and float(prev_window_l.min()) >= (orh - retest_tol)
+            held = last_c > orh
+        else:
+            broke_out = (prev_window_c < orl).any()
+            retested = float(prev_window_h.max()) >= (orl - retest_tol) and float(prev_window_h.max()) <= (orl + retest_tol)
+            held = last_c < orl
+
+        if broke_out and retested and held:
+            mult *= 1.06
+            if setup is None:
+                setup = "ORB_RETEST"
+            tags.append("pa_setup_orb_retest")
+
+    # ── Archetype Setup 3: Liquidity Sweep / Failed Breakout Detector ─────────
+    # Requires a true stop-hunt overshoot (>= 0.15 ATR past prior key level)
+    # with a strong rejection wick (>= 45% of bar range) snapping back inside.
+    bear_sweep = False
+    bull_sweep = False
+    sweep_overshoot = 0.15 * atr_safe
+    for idx_pos in (-1, -2):
+        if len(h) < abs(idx_pos) + 5:
+            continue
+        ref_slice_end = len(h) + idx_pos
+        ref_slice_start = max(0, ref_slice_end - 20)
+        ref_hi = max(orh, float(h.iloc[ref_slice_start:ref_slice_end].max()))
+        ref_lo = min(orl, float(lo.iloc[ref_slice_start:ref_slice_end].min()))
+        bar_h = float(h.iloc[idx_pos])
+        bar_l = float(lo.iloc[idx_pos])
+        bar_c = float(c.iloc[idx_pos])
+        bar_o = float(o.iloc[idx_pos])
+        bar_rng = max(bar_h - bar_l, 1e-9)
+        u_wick = (bar_h - max(bar_o, bar_c)) / bar_rng
+        l_wick = (min(bar_o, bar_c) - bar_l) / bar_rng
+        if (bar_h >= ref_hi + sweep_overshoot) and (bar_c < ref_hi) and (u_wick >= 0.45):
+            bear_sweep = True
+        if (bar_l <= ref_lo - sweep_overshoot) and (bar_c > ref_lo) and (l_wick >= 0.45):
+            bull_sweep = True
+
+    if direction == "CE" and bear_sweep:
+        mult *= 0.86          # was 0.90
+        tags.append("pa_trap_bear_sweep_against")
+    elif direction == "PE" and bull_sweep:
+        mult *= 0.86          # was 0.90
+        tags.append("pa_trap_bull_sweep_against")
+    elif (direction == "PE" and bear_sweep) or (direction == "CE" and bull_sweep):
+        mult *= (1.06 if gex_positive else 1.04)
+        if setup is None:
+            setup = "LIQUIDITY_SWEEP"
+        tags.append("pa_setup_liquidity_sweep")
+
+    # ── Archetype Setup 4: Tight Compression Breakout ─────────────────────────
+    if len(c) >= 10 and aligned_candle and body_ratio >= 0.55:
+        coil_ranges = (h.iloc[-6:-1] - lo.iloc[-6:-1])
+        coil_avg_range = float(coil_ranges.mean())
+        coil_high = float(h.iloc[-6:-1].max())
+        coil_low = float(lo.iloc[-6:-1].min())
+        vol_surge_ok = (not has_real_volume) or (vol_ratio >= 1.35)
+        if coil_avg_range <= (0.65 * atr_safe) and vol_surge_ok:
+            if direction == "CE" and last_c > coil_high:
+                mult *= 1.05
+                if setup is None:
+                    setup = "COMPRESSION_BREAKOUT"
+                tags.append("pa_setup_compression_bk")
+            elif direction == "PE" and last_c < coil_low:
+                mult *= 1.05
+                if setup is None:
+                    setup = "COMPRESSION_BREAKOUT"
+                tags.append("pa_setup_compression_bk")
+
+    mult = float(np.clip(mult, min_mult, max_mult))
+    adjusted_prob = float(np.clip(base_prob * mult, -1.0, 1.0))
+
+    meta = {
+        "enabled": True,
+        "mult": round(mult, 4),
+        "extended": extended,
+        "setup": setup,
+        "orh": round(orh, 2),
+        "orl": round(orl, 2),
+        "tags": tags,
+    }
+    return adjusted_prob, meta
+
 def _persist_vwap_shadow_observation(
     symbol: str,
     candles: pd.DataFrame,
@@ -2702,11 +3050,12 @@ class TechnicalBrain:
             return {"prob": 0.0, "direction": None, "signal_type": "HOLD",
                     "atr": 30.0, "breakdown": {"blocked": "missing_or_invalid_vix"},
                     "swing": {}, "regime": "CHOP", "vol_surge": False,
-                    "bull_candle": False, "bear_candle": False}
+                    "bull_candle": False, "bear_candle": False, "pa_meta": {}}
         result = {
             "prob": 0.0, "direction": None, "signal_type": "HOLD",
             "atr": 30.0, "breakdown": {}, "swing": {}, "regime": "CHOP",
             "vol_surge": True, "bull_candle": True, "bear_candle": True,
+            "pa_meta": {},
         }
         if candles.empty or len(candles) < 20:
             result["signal_type"] = "WARMUP"
@@ -2905,6 +3254,23 @@ class TechnicalBrain:
                 prob = float(np.clip(prob * 1.10, -1.0, 1.0))
                 vwap_gate_reason += "|gex_neg_boost"
 
+        # Soft 5-pillar + 4-setup Price Action Gate (adjusts conviction; never hard-blocks alone)
+        pa_dir = "CE" if prob >= 0 else "PE"
+        prob, pa_meta = apply_price_action_gate(
+            candles=candles,
+            spot=spot,
+            direction=pa_dir,
+            atr=result["atr"],
+            base_prob=prob,
+            index_key=str(candles.attrs.get("index_key", "")),
+            session_vwap=session_vwap_val,
+            rolling_vwap=rolling_vwap,
+            gex_positive=gex_positive,
+        )
+        if pa_meta.get("tags"):
+            vwap_gate_reason += "|" + ",".join(pa_meta["tags"])
+        result["pa_meta"] = pa_meta
+
         # Apply VIX volatility dampener LAST so post-norm multipliers cannot undo panic protection
         if vix > 28:
             prob = prob * 0.60
@@ -2967,6 +3333,7 @@ class TechnicalBrain:
                 "pcr"      : round(pcr, 2),
                 "vix"      : round(vix, 1),
                 "is_chop"  : is_chop,
+                "price_action": pa_meta,
             "vwap_shadow": {
                 "valid": shadow_valid,
                 "reason": vwap_shadow.get("reason"),
@@ -3448,16 +3815,25 @@ class StrategyEngine:
         if is_reversal:
             sl_pts = max(20, round(sl_pts * 0.75 / 5) * 5) # 25% tighter
             trail_pts = round(tp_pts * 0.8 / 5) * 5        # Delay trailing until 80% to target
+
+        # 🛡️ EXTENDED-MOVE PROTECTION: allow trade, tighten SL & trail earlier
+        pa_meta = analysis.get("pa_meta", {}) if isinstance(analysis, dict) else {}
+        if pa_meta.get("extended") and not is_reversal:
+            sl_pts = max(20, round(sl_pts * 0.85 / 5) * 5)
+            trail_pts = round(tp_pts * 0.40 / 5) * 5
+
         return {
-            "active"    : True, "type": "SNIPER",
-            "direction" : d,
-            "strike"    : strike,
-            "sl_pts"    : sl_pts,
-            "tp_pts"    : tp_pts,
-            "trail_pts" : trail_pts,
-            "expiry"    : _get_expiry(index_key, trade_type="SNIPER"),
-            "confidence": "HIGH" if abs(analysis["prob"]) >= 0.60 else "MEDIUM",
-            "vix_mul"   : mul,
+            "active"     : True, "type": "SNIPER",
+            "direction"  : d,
+            "strike"     : strike,
+            "sl_pts"     : sl_pts,
+            "tp_pts"     : tp_pts,
+            "trail_pts"  : trail_pts,
+            "expiry"     : _get_expiry(index_key, trade_type="SNIPER"),
+            "confidence" : "HIGH" if abs(analysis["prob"]) >= 0.60 else "MEDIUM",
+            "vix_mul"    : mul,
+            "pa_setup"   : pa_meta.get("setup"),
+            "pa_extended": bool(pa_meta.get("extended", False)),
         }
 
     @staticmethod
@@ -3663,6 +4039,24 @@ class StrategyEngine:
             resistance = float(history["high"].max())
             support = float(history["low"].min())
 
+            # Optional 15-min Opening Range (09:15-09:30 IST) structural anchor
+            orh = None
+            orl = None
+            if "timestamp" in closed.columns:
+                ts_all = pd.to_datetime(closed["timestamp"], errors="coerce", utc=True)
+                valid_ts = ts_all.notna()
+                if valid_ts.any():
+                    ts_ist = ts_all[valid_ts].dt.tz_convert(IST)
+                    today_date = _ist_now().date()
+                    today_mask = ts_ist.dt.date == today_date
+                    if today_mask.sum() >= 3:
+                        today_df = closed.loc[valid_ts].loc[today_mask]
+                        ts_today = ts_ist.loc[today_mask]
+                        or_mask = (ts_today.dt.hour * 60 + ts_today.dt.minute) <= (9 * 60 + 30)
+                        if or_mask.sum() >= 2:
+                            orh = float(today_df.loc[or_mask, "high"].max())
+                            orl = float(today_df.loc[or_mask, "low"].min())
+
             # Check whether a breakout is already waiting for a retest.
             if pending:
                 age = now_ts - float(pending["created_at"])
@@ -3674,6 +4068,7 @@ class StrategyEngine:
 
                 direction = pending["direction"]
                 level = float(pending["level"])
+                level_source = pending.get("level_source", "SWING_20")
                 tolerance = atr * STRONG_BK_RETEST_ATR
 
                 if direction == "UP":
@@ -3708,6 +4103,7 @@ class StrategyEngine:
                         "stage": "RETEST_CONFIRMED",
                         "direction": direction,
                         "level": level,
+                        "level_source": level_source,
                         "atr": round(float(atr), 2),
                         "volume_ratio": round(volume_ratio, 2),
                         "body_ratio": round(body_ratio, 2),
@@ -3718,34 +4114,55 @@ class StrategyEngine:
                 result["stage"] = "WAITING_FOR_RETEST"
                 result["direction"] = direction
                 result["level"] = level
+                result["level_source"] = level_source
                 result["reason"] = "retest_not_confirmed"
                 return result
 
-            # New bullish breakout.
+            # New breakout detection against 20-bar range OR 15-min Opening Range (ORH/ORL)
             breakout_buffer = atr * STRONG_BK_MIN_BREAKOUT_ATR
+            prev_close = float(history["close"].iloc[-1])
 
-            # New bullish breakout.
-            bullish = (
-                float(last["close"]) > resistance + breakout_buffer
-                and float(last["close"]) > float(last["open"])
+            bull_candle_ok = (
+                float(last["close"]) > float(last["open"])
                 and body_ratio >= STRONG_BK_MIN_BODY_RATIO
                 and volume_ratio >= STRONG_BK_VOLUME_MULT
             )
-            
-            # New bearish breakout.
-            bearish = (
-                float(last["close"]) < support - breakout_buffer
-                and float(last["close"]) < float(last["open"])
+            bear_candle_ok = (
+                float(last["close"]) < float(last["open"])
                 and body_ratio >= STRONG_BK_MIN_BODY_RATIO
                 and volume_ratio >= STRONG_BK_VOLUME_MULT
             )
+
+            bull_swing = bull_candle_ok and (float(last["close"]) > resistance + breakout_buffer)
+            bull_orb = (
+                bull_candle_ok
+                and orh is not None
+                and prev_close <= orh
+                and float(last["close"]) > orh + breakout_buffer
+            )
+
+            bear_swing = bear_candle_ok and (float(last["close"]) < support - breakout_buffer)
+            bear_orb = (
+                bear_candle_ok
+                and orl is not None
+                and prev_close >= orl
+                and float(last["close"]) < orl - breakout_buffer
+            )
+
+            bullish = bull_swing or bull_orb
+            bearish = bear_swing or bear_orb
 
             if not bullish and not bearish:
                 result["reason"] = "breakout_filters_not_met"
                 return result
 
             direction = "UP" if bullish else "DOWN"
-            level = resistance if bullish else support
+            if bullish:
+                level = orh if (bull_orb and not bull_swing) else resistance
+                level_source = "ORB_15M" if (bull_orb and not bull_swing) else "SWING_20"
+            else:
+                level = orl if (bear_orb and not bear_swing) else support
+                level_source = "ORB_15M" if (bear_orb and not bear_swing) else "SWING_20"
 
             extension = (
                 float(last["close"]) - level
@@ -3760,6 +4177,7 @@ class StrategyEngine:
             pending.update({
                 "direction": direction,
                 "level": float(level),
+                "level_source": level_source,
                 "created_at": float(now_ts),
             })
 
@@ -3768,6 +4186,7 @@ class StrategyEngine:
                 "stage": "BREAKOUT_DETECTED",
                 "direction": direction,
                 "level": float(level),
+                "level_source": level_source,
                 "atr": round(float(atr), 2),
                 "volume_ratio": round(volume_ratio, 2),
                 "body_ratio": round(body_ratio, 2),
@@ -4337,7 +4756,7 @@ class ActiveSignal:
         self.is_free_signal = is_free_signal
         self.trailed        = False
         self.active         = True
-        self.live_executed  = False
+        self.live_executed  = not is_free_signal
         self.created_at     = time.time()
 
         # 🔥 UNIVERSAL TARGET LADDER WITH T2.5 PROFIT LOCK
@@ -4477,6 +4896,7 @@ class TargetMonitor:
             if submit_live_entry and not sig.is_free_signal:
                 from trading_live.engine_hooks import submit_engine_entry
 
+                sig.live_executed = False
                 try:
                     live_result = submit_engine_entry(
                         sig,
@@ -4485,6 +4905,9 @@ class TargetMonitor:
                     )
 
                     if live_result is None:
+                        # Ambiguous result: fail-safe True so broker exit/reconciliation
+                        # still runs if an order actually reached Angel One.
+                        sig.live_executed = True
                         _log.error(
                             "LIVE ENTRY NOT CONFIRMED signal=%s reason=NO_RESULT",
                             sig.signal_id,
@@ -4495,13 +4918,15 @@ class TargetMonitor:
                         ).upper()
 
                         if live_status in {"SKIPPED", "REJECTED", "ENTRY_FAILED"}:
+                            sig.live_executed = False
                             _log.warning(
-                                "LIVE ENTRY NOT EXECUTED signal=%s status=%s reason=%s",
+                                "LIVE ENTRY NOT EXECUTED (tracking paper targets) signal=%s status=%s reason=%s",
                                 sig.signal_id,
                                 live_status,
                                 live_result.get("reason", live_result.get("error", "")),
                             )
                         else:
+                            sig.live_executed = True
                             _log.info(
                                 "LIVE ENTRY BRIDGE ACCEPTED signal=%s status=%s",
                                 sig.signal_id,
@@ -4509,18 +4934,43 @@ class TargetMonitor:
                             )
 
                 except Exception as exc:
+                    err_upper = str(exc).upper()
+                    definite_reject = any(
+                        tok in err_upper
+                        for tok in (
+                            "LIVE ENTRY REJECTED",
+                            "PRE-TRADE RISK REJECTED",
+                            "SKIPPED",
+                        )
+                    )
+                    # Definite rejection -> paper-only tracking; ambiguous error -> fail-safe True.
+                    sig.live_executed = not definite_reject
                     _log.error(
-                        "LIVE ENTRY NOT CONFIRMED signal=%s reason=%s",
+                        "LIVE ENTRY NOT CONFIRMED (live_executed=%s) signal=%s reason=%s",
+                        sig.live_executed,
                         sig.signal_id,
                         exc,
                         exc_info=True,
                     )
 
+                if persist_state and SIGNAL_STATE_PG_ENABLED:
+                    try:
+                        from trading_live.signal_state import save_signal_state
+                        save_signal_state(sig)
+                    except Exception:
+                        _log.warning(
+                            "Could not refresh signal state (live_executed=%s) for %s",
+                            sig.live_executed,
+                            sig.signal_id,
+                            exc_info=True,
+                        )
+
             with self._lock:
                 self._signals[sig.signal_id] = sig
             _log.info(
                 f"Monitor registered: {sig.signal_id}  "
-                f"entry=₹{sig.entry_premium}  SL=₹{sig.sl_price}  TGT=₹{sig.tp_price}"
+                f"entry=₹{sig.entry_premium}  SL=₹{sig.sl_price}  TGT=₹{sig.tp_price}  "
+                f"live_executed={getattr(sig, 'live_executed', False)}"
             )
         finally:
             with self._lock:
@@ -5321,7 +5771,7 @@ class DailySignalEngine:
                     self.monitor.register(sig, submit_live_entry=False)
                     try:
                         from trading_live.engine_hooks import live_management_requested, sync_engine_stop
-                        if live_management_requested() and not sig.is_free_signal:
+                        if live_management_requested() and not sig.is_free_signal and getattr(sig, "live_executed", True):
                             sync_engine_stop(sig)
                     except Exception:
                         _log.critical(
@@ -5702,6 +6152,11 @@ class DailySignalEngine:
                 "breakout_level": level,
                 "breakout_volume_ratio": breakout.get("volume_ratio"),
                 "breakout_body_ratio": breakout.get("body_ratio"),
+                "breakout_level_source": breakout.get("level_source", "SWING_20"),
+                "price_action_mult": analysis.get("pa_meta", {}).get("mult"),
+                "price_action_setup": analysis.get("pa_meta", {}).get("setup"),
+                "price_action_extended": analysis.get("pa_meta", {}).get("extended", False),
+                "price_action_tags": analysis.get("pa_meta", {}).get("tags", []),
             })
 
             # 14. Notify only after successful registration.
@@ -5855,6 +6310,8 @@ class DailySignalEngine:
                 elif signal_prob < entry_floor and analysis["signal_type"] in ["SNIPER", "SCALP"]:
                     _log.info(f"⚠️ Signal blocked for {idx_key}: Prob {signal_prob:.3f} < {entry_floor:.3f} threshold")
                     analysis["signal_type"] = "HOLD"
+                elif is_potential_reversal and is_valid_time and signal_prob >= entry_floor and analysis["signal_type"] == "SCALP":
+                    analysis["signal_type"] = "SNIPER"
 
                 sniper     = self.strategy.sniper(analysis, snap, idx_key)
 
@@ -6148,6 +6605,10 @@ class DailySignalEngine:
                             "outcome"    : None, "exit_time": None,
                             "trigger"    : trigger_type,
                             "vwap_gate_reason": analysis.get("vwap_gate_reason", "none"),
+                            "price_action_mult": analysis.get("pa_meta", {}).get("mult"),
+                            "price_action_setup": analysis.get("pa_meta", {}).get("setup"),
+                            "price_action_extended": analysis.get("pa_meta", {}).get("extended", False),
+                            "price_action_tags": analysis.get("pa_meta", {}).get("tags", []),
                         })
                         _log.info(f"📝 {sniper_type} logged: {sig_id}")
 
@@ -6661,6 +7122,10 @@ class DailySignalEngine:
                     "exit_price" : None, "pnl_pts": None, "pnl_inr": None,
                     "outcome"    : None, "exit_time": None,
                     "vwap_gate_reason": analysis.get("vwap_gate_reason", "none"),
+                    "price_action_mult": analysis.get("pa_meta", {}).get("mult"),
+                    "price_action_setup": analysis.get("pa_meta", {}).get("setup"),
+                    "price_action_extended": analysis.get("pa_meta", {}).get("extended", False),
+                    "price_action_tags": analysis.get("pa_meta", {}).get("tags", []),
                 })
 
                 if (self._best_signal is None or abs(prob) > abs(self._best_signal.get("prob", 0))):

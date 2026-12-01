@@ -891,8 +891,13 @@ def run_suite_5_strategies_and_monitor(eng, tr: HardcoreTestRunner):
         engine_inst = eng.DailySignalEngine()
     engine_inst.monitor._signals.clear()
 
+    # Use clean directional bearish bars (avoid random seed-42 73% bullish hammer pin-bar on bar 44)
+    bear_df = build_ohlcv_from_closes(
+        np.linspace(26100, 25650, 45), make_ist_dt(9, 15), vol_spikes={44: 2.2}, wick_scale=0.0002
+    )
+    bear_df.loc[bear_df.index[-1], ["open", "high", "low", "close"]] = [25662.0, 25664.0, 25648.0, 25650.0]
     bear_df = attach_session_vwap_shadow(
-        build_ohlcv_from_closes(np.linspace(26100, 25650, 45), make_ist_dt(9, 15), vol_spikes={44: 2.2}),
+        bear_df,
         futures_basis=50.0, valid=True, force_session_distance=-180.0, valid_bars=40, index_key="NIFTY",
     )
     bear_snap = {"spot": 25650.0, "vix": 15.0, "pcr": 0.65, "net_gex": -120.0, "candles": bear_df, "_age_s": 5.0}
@@ -944,6 +949,7 @@ def run_suite_5_strategies_and_monitor(eng, tr: HardcoreTestRunner):
 # ==============================================================================
 #  SUITE 6: 40-DAY MESSY SYNTHETIC STRESS BENCHMARK (OLD vs NEW, ALL 4 INDICES)
 # ==============================================================================
+
 def run_suite_6_40day_benchmark(eng, tr: HardcoreTestRunner):
     tr.section("SUITE 6: 40-DAY MESSY SYNTHETIC STRESS BENCHMARK (OLD vs NEW)")
 
@@ -1074,6 +1080,200 @@ def run_suite_6_40day_benchmark(eng, tr: HardcoreTestRunner):
 
 
 # ==============================================================================
+#  SUITE 7: PRICE ACTION GATE, 4 SETUPS, ORB-15M & PAPER-MIRROR SAFETY
+# ==============================================================================
+def run_suite_7_price_action_and_paper_mirroring(eng, tr: HardcoreTestRunner):
+    tr.section("SUITE 7: PRICE ACTION GATE, 4 SETUPS, ORB-15M & PAPER-MIRROR SAFETY")
+
+    def _ts(n: int, hh: int = 9, mm: int = 15, step: int = 5):
+        base = make_ist_dt(hh, mm)
+        return [pd.Timestamp(base) + pd.Timedelta(minutes=step * i) for i in range(n)]
+
+    # 7A. Dec 1 1:50 PM Exhausted Afternoon Bottom Trap -> dampened < 0.78 & extended=True
+    c_t = np.linspace(26100, 25820, 25).tolist() + [25830, 25845, 25835, 25855, 25860]
+    o_t = [c_t[0]] + c_t[:-1]
+    h_t = [max(o, c) + 8.0 for o, c in zip(o_t, c_t)]
+    l_t = [min(o, c) - 8.0 for o, c in zip(o_t, c_t)]
+    o_t[-1], c_t[-1], h_t[-1], l_t[-1] = 25848.0, 25856.0, 25858.0, 25825.0
+    df_trap = pd.DataFrame({
+        "timestamp": _ts(30), "open": o_t, "high": h_t, "low": l_t, "close": c_t, "volume": [1000.0] * 30,
+    })
+    with patch.object(eng, "_ist_now", return_value=make_ist_dt(13, 50)):
+        p_trap, m_trap = eng.apply_price_action_gate(
+            df_trap, spot=25856.0, direction="PE", atr=15.0, base_prob=-1.0, index_key="NIFTY"
+        )
+    tr.check(
+        "Dec 1 1:50 PM exhausted bottom trap dampened below 0.78 & flagged extended",
+        abs(p_trap) < 0.78 and m_trap["extended"] is True,
+        f"prob={p_trap:.4f}, mult={m_trap['mult']}, tags={m_trap['tags']}",
+    )
+
+    # 7B. Session VWAP Pullback & Rejection boosts conviction
+    c_v = [26020, 26010, 26005, 26002, 25995, 25990, 25985, 25980, 25972, 25965,
+           25960, 25955, 25950, 25948, 25945, 25942, 25940, 25945, 25952, 25958,
+           25965, 25970, 25973, 25972, 25945]
+    o_v = [26025] + c_v[:-1]
+    o_v[-1] = 25973
+    h_v = [max(o, c) + 4 for o, c in zip(o_v, c_v)]
+    l_v = [min(o, c) - 4 for o, c in zip(o_v, c_v)]
+    h_v[-2], h_v[-1], l_v[-1] = 25976, 25975, 25943
+    df_vwap = pd.DataFrame({
+        "timestamp": _ts(25), "open": o_v, "high": h_v, "low": l_v, "close": c_v,
+        "volume": [1000.0] * 24 + [1800.0],
+    })
+    with patch.object(eng, "_ist_now", return_value=make_ist_dt(10, 45)):
+        p_v, m_v = eng.apply_price_action_gate(
+            df_vwap, spot=25945.0, direction="PE", atr=15.0, base_prob=-0.74,
+            index_key="NIFTY", session_vwap=25975.0, rolling_vwap=25974.0,
+        )
+    tr.check(
+        "Session VWAP Pullback & Rejection detects setup & boosts prob",
+        abs(p_v) > 0.78 and m_v["setup"] == "VWAP_PULLBACK",
+        f"prob={p_v:.4f}, setup={m_v['setup']}",
+    )
+
+    # 7C. Liquidity Sweep penalizes trapped breakout chaser & rewards fade
+    df_sw = df_vwap.copy()
+    df_sw.loc[df_sw.index[-1], ["open", "high", "low", "close"]] = [26025.0, 26055.0, 26018.0, 26020.0]
+    with patch.object(eng, "_ist_now", return_value=make_ist_dt(10, 45)):
+        p_sw_ce, m_sw_ce = eng.apply_price_action_gate(
+            df_sw, spot=26020.0, direction="CE", atr=15.0, base_prob=0.85, index_key="NIFTY", gex_positive=True
+        )
+        p_sw_pe, m_sw_pe = eng.apply_price_action_gate(
+            df_sw, spot=26020.0, direction="PE", atr=15.0, base_prob=-0.75, index_key="NIFTY", gex_positive=True
+        )
+    tr.check(
+        "Liquidity Sweep penalizes opposing CE trap & tags fade PE setup",
+        "pa_trap_bear_sweep_against" in m_sw_ce["tags"]
+        and p_sw_ce < 0.75
+        and m_sw_pe["setup"] == "LIQUIDITY_SWEEP",
+        f"ce={p_sw_ce:.4f}, pe={p_sw_pe:.4f}, pe_setup={m_sw_pe['setup']}",
+    )
+
+    # 7D. Tight Compression Breakout detects coil expansion & boosts
+    c_g = [26000] * 19 + [26002, 26003, 26001, 26004, 26003, 26028]
+    o_g = [25998] * 19 + [26000, 26001, 26000, 26002, 26002, 26004]
+    h_g = [26020] * 19 + [26006, 26006, 26005, 26007, 26006, 26030]
+    l_g = [25980] * 19 + [25998, 25999, 25998, 26000, 25999, 26003]
+    df_comp = pd.DataFrame({
+        "timestamp": _ts(25), "open": o_g, "high": h_g, "low": l_g, "close": c_g,
+        "volume": [1000.0] * 24 + [1900.0],
+    })
+    with patch.object(eng, "_ist_now", return_value=make_ist_dt(10, 45)):
+        p_comp, m_comp = eng.apply_price_action_gate(
+            df_comp, spot=26028.0, direction="CE", atr=30.0, base_prob=0.75, index_key="NIFTY"
+        )
+    tr.check(
+        "Tight Compression Breakout detects coil expansion & boosts prob",
+        m_comp["setup"] == "COMPRESSION_BREAKOUT" and p_comp > 0.80,
+        f"prob={p_comp:.4f}, setup={m_comp['setup']}",
+    )
+
+    # 7E. Extended-move defensive SL (0.85x) & earlier trail (40%) in StrategyEngine.sniper()
+    with patch.object(eng, "_get_expiry", return_value="08 DEC 26"):
+        norm_sn = eng.StrategyEngine.sniper(
+            {"signal_type": "SNIPER", "direction": "PE", "prob": -0.85, "atr": 25.0, "vol_surge": True, "pa_meta": {"extended": False}},
+            {"spot": 25900.0, "vix": 15.0}, "NIFTY",
+        )
+        ext_sn = eng.StrategyEngine.sniper(
+            {"signal_type": "SNIPER", "direction": "PE", "prob": -0.85, "atr": 25.0, "vol_surge": True, "pa_meta": {"extended": True, "setup": "VWAP_PULLBACK"}},
+            {"spot": 25900.0, "vix": 15.0}, "NIFTY",
+        )
+    tr.check(
+        "Extended PA trade tightens SL & pulls breakeven trail earlier",
+        ext_sn["sl_pts"] < norm_sn["sl_pts"] and ext_sn["trail_pts"] < norm_sn["trail_pts"],
+        f"norm=({norm_sn['sl_pts']},{norm_sn['trail_pts']}) -> ext=({ext_sn['sl_pts']},{ext_sn['trail_pts']})",
+    )
+
+    # 7F. Strong Breakout anchors to 15-min Opening Range (ORB_15M)
+    o_e, h_e, l_e, c_e = [26000.0] * 25, [26018.0] * 25, [25985.0] * 25, [26005.0] * 25
+    h_e[0], l_e[0] = 26020.0, 25980.0
+    h_e[6] = 26060.0
+    c_e[23] = 26015.0
+    o_e[24], h_e[24], l_e[24], c_e[24] = 26016.0, 26032.0, 26015.0, 26030.0
+    df_orb = pd.DataFrame({
+        "timestamp": _ts(25), "open": o_e, "high": h_e, "low": l_e, "close": c_e,
+        "volume": [1000.0] * 24 + [2200.0], "is_complete": [True] * 25,
+    })
+    with patch.object(eng, "_ist_now", return_value=make_ist_dt(11, 20)):
+        bk_orb = eng.StrategyEngine.strong_breakout_retest(df_orb, spot=26030.0, index_key="NIFTY", pending={}, now_ts=1000.0)
+    tr.check(
+        "Strong Breakout detects 15-Min ORB level breakout (level_source=ORB_15M)",
+        bk_orb["stage"] == "BREAKOUT_DETECTED" and bk_orb.get("level_source") == "ORB_15M" and bk_orb["level"] == 26020.0,
+        f"stage={bk_orb['stage']}, source={bk_orb.get('level_source')}, level={bk_orb['level']}",
+    )
+
+    # 7G. Paper-Mirroring live_executed safety: rejected live entry closes paper-only without broker exit
+    orig_entry = sys.modules["trading_live.engine_hooks"].submit_engine_entry
+    orig_exit = sys.modules["trading_live.engine_hooks"].submit_engine_exit
+    orig_sync = sys.modules["trading_live.engine_hooks"].sync_engine_stop
+    broker_exits = []
+    broker_syncs = []
+    try:
+        sys.modules["trading_live.engine_hooks"].submit_engine_entry = MagicMock(
+            side_effect=RuntimeError("LIVE ENTRY REJECTED signal=REJ_PAPER_1: Pre-trade risk rejected")
+        )
+        sys.modules["trading_live.engine_hooks"].submit_engine_exit = MagicMock(
+            side_effect=lambda s, r, p: (broker_exits.append(s.signal_id), True)[1]
+        )
+        sys.modules["trading_live.engine_hooks"].sync_engine_stop = MagicMock(
+            side_effect=lambda s: (broker_syncs.append(s.signal_id), True)[1]
+        )
+
+        sl_fetcher = MagicMock()
+        sl_fetcher.get_option_premium.return_value = 90.0
+        mon_paper = eng.TargetMonitor(sl_fetcher, start_thread=False)
+        sig_rej = eng.ActiveSignal(
+            "REJ_PAPER_1", "NIFTY", "PE", 25950, "01 DEC 26", 150.0, 35.0, 90.0, 45.0, 65, "ZERO_HERO"
+        )
+        mon_paper.register(sig_rej, record_ledger=False, persist_state=False, submit_live_entry=True)
+        mon_paper._check_one(sig_rej)
+        tr.check(
+            "Rejected live entry sets live_executed=False & closes paper SL without broker calls",
+            sig_rej.live_executed is False and sig_rej.active is False and len(broker_exits) == 0 and len(broker_syncs) == 0,
+            f"live_executed={sig_rej.live_executed}, active={sig_rej.active}, exits={broker_exits}",
+        )
+
+        # 7H. Accepted live entry sets live_executed=True & fires broker exit on SL
+        sys.modules["trading_live.engine_hooks"].submit_engine_entry = MagicMock(return_value={"status": "FILLED"})
+        sig_live = eng.ActiveSignal(
+            "LIVE_OK_1", "NIFTY", "CE", 26000, "08 DEC 26", 150.0, 35.0, 90.0, 45.0, 65, "JACKPOT"
+        )
+        mon_paper.register(sig_live, record_ledger=False, persist_state=False, submit_live_entry=True)
+        mon_paper._check_one(sig_live)
+        tr.check(
+            "Accepted live entry sets live_executed=True & fires broker exit on SL",
+            sig_live.live_executed is True and sig_live.active is False and broker_exits == ["LIVE_OK_1"],
+            f"live_executed={sig_live.live_executed}, exits={broker_exits}",
+        )
+    finally:
+        sys.modules["trading_live.engine_hooks"].submit_engine_entry = orig_entry
+        sys.modules["trading_live.engine_hooks"].submit_engine_exit = orig_exit
+        sys.modules["trading_live.engine_hooks"].sync_engine_stop = orig_sync
+
+    # 7I. Paper-mirroring env flag unlocks _paper_ledger_enabled() in live mode
+    with patch.dict(os.environ, {
+        "PAPER_LEDGER_ENABLED": "true",
+        "PAPER_MIRROR_IN_LIVE": "true",
+        "TRADING_MODE": "live",
+        "TRADING_ENABLED": "true",
+        "ALLOW_ORDER_SUBMISSION": "true",
+    }):
+        mirror_on = eng._paper_ledger_enabled()
+    with patch.dict(os.environ, {
+        "PAPER_LEDGER_ENABLED": "true",
+        "PAPER_MIRROR_IN_LIVE": "false",
+        "TRADING_MODE": "live",
+        "TRADING_ENABLED": "true",
+        "ALLOW_ORDER_SUBMISSION": "true",
+    }):
+        mirror_off = eng._paper_ledger_enabled()
+    tr.check(
+        "_paper_ledger_enabled() honors PAPER_MIRROR_IN_LIVE in live mode",
+        mirror_on is True and mirror_off is False,
+        f"mirror_on={mirror_on}, mirror_off={mirror_off}",
+    )
+# ==============================================================================
 #  MAIN ENTRY
 # ==============================================================================
 def main():
@@ -1095,6 +1295,7 @@ def main():
         run_suite_4_corrupted_data(eng, tr)
         run_suite_5_strategies_and_monitor(eng, tr)
         run_suite_6_40day_benchmark(eng, tr)
+        run_suite_7_price_action_and_paper_mirroring(eng, tr)
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
