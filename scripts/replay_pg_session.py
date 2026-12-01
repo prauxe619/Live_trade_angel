@@ -84,15 +84,15 @@ def load_vwap_history(symbol: str, target_date) -> pd.DataFrame:
         for query in (
             """
             SELECT observed_at AS ts, session_vwap, session_distance, session_direction,
-                   futures_valid_bars, shadow_valid, india_vix
-            FROM vwap_shadow_observations
+                   futures_valid_bars, shadow_valid, NULL::float AS india_vix
+            FROM public.vwap_shadow_collection_observations
             WHERE symbol = %s AND session_date = %s
             ORDER BY observed_at ASC
             """,
             """
             SELECT observed_at AS ts, session_vwap, session_distance, session_direction,
-                   futures_valid_bars, shadow_valid, NULL::float AS india_vix
-            FROM public.vwap_shadow_collection_observations
+                   futures_valid_bars, shadow_valid, india_vix
+            FROM vwap_shadow_observations
             WHERE symbol = %s AND session_date = %s
             ORDER BY observed_at ASC
             """,
@@ -250,7 +250,7 @@ def replay_day(target_date_str: str, indices: list[str], every_5m: bool, default
             scan_ist = datetime(target_date.year, target_date.month, target_date.day, hh, mm, tzinfo=IST)
             scan_utc = pd.Timestamp(scan_ist).tz_convert("UTC")
 
-            sub = df_all[df_all["timestamp"] <= scan_utc].tail(120).copy()
+            sub = df_all[df_all["timestamp"] <= scan_utc].tail(400).copy()   # was tail(120)
             if len(sub) < 20:
                 continue
 
@@ -322,6 +322,10 @@ def replay_day(target_date_str: str, indices: list[str], every_5m: bool, default
                         f"      [{tag} FILL] {sim['kind']} {sniper['strike']} {sniper['direction']} ({sim['expiry']}) | "
                         f"entry=₹{sim['entry']} -> exit=₹{sim['exit']} ({sim['exit_hm']}) | "
                         f"{sim['pts']:+.1f} pts | ₹{sim['inr']:+,d} [{sim['outcome']}]"
+                    )
+                else:
+                    print(
+                        f"      [{tag} SKIP] {sniper['strike']} {sniper['direction']} ({sim['status']})"
                     )
 
     print("\n=== SUMMARY (REAL OPTION TICKS, 1 LOT) ===")

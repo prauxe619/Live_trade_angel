@@ -395,6 +395,43 @@ def apply_price_action_gate(
     setup: Optional[str] = None
 
     spot = float(spot)
+
+    # If fed 1-min PostgreSQL bars (median spacing <= 90s), aggregate to 5-min for PA structure
+    # so EMA(20), wicks, swings, and ATR are evaluated on true 5-min candles.
+    if "timestamp" in candles.columns and len(candles) >= 25:
+        _ts_check = pd.to_datetime(candles["timestamp"], errors="coerce", utc=True)
+        _diffs = _ts_check.diff().dt.total_seconds().dropna()
+        if not _diffs.empty and float(_diffs.median()) <= 90.0:
+            _work = candles.copy()
+            _work["_ts"] = _ts_check
+            _agg = {"open": "first", "high": "max", "low": "min", "close": "last"}
+            if "volume" in _work.columns:
+                _agg["volume"] = "sum"
+            if "futures_volume" in _work.columns:
+                _agg["futures_volume"] = "sum"
+            _res5 = (
+                _work.dropna(subset=["_ts"])
+                .set_index("_ts")
+                .resample("5min")
+                .agg(_agg)
+                .dropna(subset=["open", "high", "low", "close"])
+                .reset_index()
+                .rename(columns={"_ts": "timestamp"})
+            )
+            if len(_res5) >= 20:
+                candles = _res5
+                _tr5 = pd.concat(
+                    [
+                        candles["high"].astype(float) - candles["low"].astype(float),
+                        (candles["high"].astype(float) - candles["close"].astype(float).shift()).abs(),
+                        (candles["low"].astype(float) - candles["close"].astype(float).shift()).abs(),
+                    ],
+                    axis=1,
+                ).max(axis=1)
+                _atr5 = float(_tr5.rolling(14, min_periods=5).mean().iloc[-1])
+                if math.isfinite(_atr5) and _atr5 > 0:
+                    atr = _atr5
+
     o = candles["open"].astype(float)
     h = candles["high"].astype(float)
     lo = candles["low"].astype(float)
@@ -473,7 +510,7 @@ def apply_price_action_gate(
     prior_20_low = float(lo.iloc[-21:-1].min()) if len(lo) >= 21 else float(lo.iloc[:-1].min())
     prior_20_close_high = float(c.iloc[-21:-1].max()) if len(c) >= 21 else float(c.iloc[:-1].max())
     prior_20_close_low = float(c.iloc[-21:-1].min()) if len(c) >= 21 else float(c.iloc[:-1].min())
-    
+
     broke_20_level = False
     if direction == "CE":
         broke_20_level = (last_c >= prior_20_high) or (aligned_candle and last_c > prior_20_close_high)
@@ -2289,7 +2326,7 @@ class SignalDataFetcher:
                 df["volume"] = 0
             if len(df) < 6:
                 return empty
-            return df.tail(120).reset_index(drop=True)
+            return df.tail(400).reset_index(drop=True)
         except Exception as exc:
             _log.warning(f"Rejected malformed snapshot candles: {exc}")
             return empty
@@ -2318,7 +2355,7 @@ class SignalDataFetcher:
                           AND is_complete = TRUE
                           AND UPPER(quality_status) = 'VALID'
                         ORDER BY ts DESC
-                        LIMIT 120
+                        LIMIT 400
                     """, (index_key,))
 
                     rows = cur.fetchall()
@@ -2509,6 +2546,7 @@ class SignalDataFetcher:
                         # 🔧 TIMEFRAME FIX: Resample 1-min API data to 5-min to match JSON lookbacks
                         for col in ("open", "high", "low", "close", "volume"):
                             df[col] = pd.to_numeric(df[col], errors="coerce")
+                        df["volume"] = df["volume"].fillna(0.0)
                         df = df.dropna(subset=["timestamp", "open", "high", "low", "close"])
                         df = df[(df[["open", "high", "low", "close"]] > 0).all(axis=1)]
                         df = df[(df["high"] >= df[["open", "close", "low"]].max(axis=1)) &
@@ -3091,7 +3129,7 @@ class TechnicalBrain:
         bb_pos = float(((c - (bb_mid - 2*bb_std)) / (4*bb_std)).clip(0,1).iloc[-1])
         bb_w   = float((4 * bb_std / bb_mid).iloc[-1])
 
-        vol = candles.get("volume", pd.Series([1]*len(c))).astype(float).replace(0, 1)
+        vol = candles.get("volume", pd.Series([1]*len(c))).astype(float).fillna(0).replace(0, 1)
         # Anchor VWAP to today's session only — use last 75 bars max (5-min × 75 = 6.25h covers full session)
         _session_len = min(len(c), 75)
         _c_s   = c.iloc[-_session_len:]
@@ -3114,7 +3152,7 @@ class TechnicalBrain:
         gex_negative = inst_fresh and (gex < 0)   # Accelerating / trend regime
 
         # ── v9/v10/v11: Volume surge — bypass for flat/fake volume data ──────
-        vol_series = candles.get("volume", pd.Series([1]*len(c))).astype(float).replace(0, 1)
+        vol_series = candles.get("volume", pd.Series([1]*len(c))).astype(float).fillna(0).replace(0, 1)
         
         if vol_series.max() == vol_series.min():
             vol_surge = True   # flat volume = index spot data, bypass the check
