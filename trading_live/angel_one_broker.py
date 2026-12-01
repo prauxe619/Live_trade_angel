@@ -1042,7 +1042,7 @@ class AngelOneBroker:
             else:
                 usable = max(0.0, avail_cash)
 
-            _log.info(
+            log.info(
                 "RMS FUNDS: net=%s availablecash=%.2f collateral=%.2f utilised_debits=%.2f -> usable=%.2f",
                 raw_net,
                 avail_cash,
