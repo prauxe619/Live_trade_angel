@@ -1031,5 +1031,24 @@ class AngelOneBroker:
     def available_cash(self) -> float:
         res = self._call("rmsLimit")
         if isinstance(res, dict) and res.get("status") and res.get("data"):
-            return _num(res["data"].get("availablecash"), float, 0.0)
+            data = res["data"]
+            raw_net = data.get("net")
+            avail_cash = _num(data.get("availablecash"), float, 0.0)
+            collateral = max(0.0, _num(data.get("collateral"), float, 0.0))
+
+            if raw_net is not None and str(raw_net).strip() != "":
+                net = _num(raw_net, float, 0.0)
+                usable = max(0.0, net - collateral)
+            else:
+                usable = max(0.0, avail_cash)
+
+            _log.info(
+                "RMS FUNDS: net=%s availablecash=%.2f collateral=%.2f utilised_debits=%.2f -> usable=%.2f",
+                raw_net,
+                avail_cash,
+                collateral,
+                _num(data.get("utiliseddebits"), float, 0.0),
+                usable,
+            )
+            return usable
         raise BrokerSafetyError("Could not read available funds")
