@@ -1208,11 +1208,14 @@ def _append_signal_log(entry: dict) -> None:
         _log.warning(f"DB insert error: {e}")
 
 def _paper_ledger_enabled() -> bool:
-    """Paper ledger is opt-in and only runs when all order-safety gates are off."""
+    """Run paper ledger in pure paper mode, or alongside live mode when PAPER_MIRROR_IN_LIVE=true."""
     truthy = {"1", "true", "yes", "on"}
+    if os.getenv("PAPER_LEDGER_ENABLED", "false").strip().lower() not in truthy:
+        return False
+    if os.getenv("PAPER_MIRROR_IN_LIVE", "false").strip().lower() in truthy:
+        return True
     return (
-        os.getenv("PAPER_LEDGER_ENABLED", "false").strip().lower() in truthy
-        and os.getenv("TRADING_MODE", "paper").strip().lower() == "paper"
+        os.getenv("TRADING_MODE", "paper").strip().lower() == "paper"
         and os.getenv("TRADING_ENABLED", "false").strip().lower() not in truthy
         and os.getenv("ALLOW_ORDER_SUBMISSION", "false").strip().lower() not in truthy
     )
@@ -4334,6 +4337,7 @@ class ActiveSignal:
         self.is_free_signal = is_free_signal
         self.trailed        = False
         self.active         = True
+        self.live_executed  = False
         self.created_at     = time.time()
 
         # 🔥 UNIVERSAL TARGET LADDER WITH T2.5 PROFIT LOCK
@@ -4720,7 +4724,7 @@ class TargetMonitor:
             if SIGNAL_STATE_PG_ENABLED and not sig.is_free_signal:
                 from trading_live.signal_state import save_signal_state
                 save_signal_state(sig)
-            if not sig.is_free_signal:
+            if not sig.is_free_signal and getattr(sig, "live_executed", True):
                 from trading_live.engine_hooks import sync_engine_stop
                 sync_engine_stop(sig)
             return
@@ -4765,7 +4769,7 @@ class TargetMonitor:
                 if SIGNAL_STATE_PG_ENABLED and not sig.is_free_signal:
                     from trading_live.signal_state import save_signal_state
                     save_signal_state(sig)
-                if not sig.is_free_signal:
+                if not sig.is_free_signal and getattr(sig, "live_executed", True):
                     from trading_live.engine_hooks import sync_engine_stop
                     sync_engine_stop(sig)
 
@@ -4808,7 +4812,7 @@ class TargetMonitor:
                 sig._closing = True  # Lock acquired
 
             try:
-                if not sig.is_free_signal:
+                if not sig.is_free_signal and getattr(sig, "live_executed", True):
                     from trading_live.engine_hooks import submit_engine_exit
                     if not submit_engine_exit(sig, exit_reason, curr):
                         _log.error(
@@ -4897,7 +4901,7 @@ class TargetMonitor:
                     sig._closing = True
 
                 try:
-                    if not sig.is_free_signal:
+                    if not sig.is_free_signal and getattr(sig, "live_executed", True):
                         from trading_live.engine_hooks import submit_engine_exit
                         if not submit_engine_exit(sig, "3:25_EXIT", curr):
                             _log.error("LIVE EOD exit not confirmed: %s; will retry", sig.signal_id)
@@ -4950,7 +4954,7 @@ class TargetMonitor:
                     _log.error("Scheduled close blocked: no validated bid for %s; signal remains open", sig.signal_id)
                     continue
                 # force_close_swing()
-                if not sig.is_free_signal:
+                if not sig.is_free_signal and getattr(sig, "live_executed", True):
                     from trading_live.engine_hooks import submit_engine_exit
                     if not submit_engine_exit(sig, "9:25_SWING_EXIT", curr):
                         _log.error("LIVE swing exit not confirmed: %s", sig.signal_id)
@@ -5004,7 +5008,7 @@ class TargetMonitor:
                     sig._closing = True
 
                 try:
-                    if not sig.is_free_signal:
+                    if not sig.is_free_signal and getattr(sig, "live_executed", True):
                         from trading_live.engine_hooks import submit_engine_exit
                         if not submit_engine_exit(sig, "REVERSAL", curr):
                             _log.error("LIVE reversal exit not confirmed: %s", sig.signal_id)
@@ -5268,7 +5272,7 @@ class DailySignalEngine:
                 # before a crash must not remain only in engine memory.
                 try:
                     from trading_live.engine_hooks import live_management_requested, sync_engine_stop
-                    if live_management_requested() and not sig.is_free_signal:
+                    if live_management_requested() and not sig.is_free_signal and getattr(sig, "live_executed", True):
                         sync_engine_stop(sig)
                 except Exception:
                     _log.critical(
@@ -5313,6 +5317,7 @@ class DailySignalEngine:
                         signal_type   = r.get("signal_type"),
                         is_free_signal= (r.get("channel") == "FREE"),
                     )
+                    sig.live_executed = bool(r.get("live_executed", True))
                     self.monitor.register(sig, submit_live_entry=False)
                     try:
                         from trading_live.engine_hooks import live_management_requested, sync_engine_stop
@@ -5372,6 +5377,7 @@ class DailySignalEngine:
         sig.trail_trigger = float(r["trail_trigger"])
         sig.trailed = bool(r["trailed"])
         sig.active = bool(r["active"])
+        sig.live_executed = bool(r.get("live_executed", True))
         sig.created_at = float(r["created_at"])
         sig.targets = [
             {
