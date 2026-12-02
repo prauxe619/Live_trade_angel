@@ -329,6 +329,40 @@ def apply_dual_vwap_gate(
             reason = "session_vwap_aligned_rolling_divergence"
 
     return adjusted_prob, True, reason
+    
+def _ensure_5m_candles(candles: pd.DataFrame) -> pd.DataFrame:
+    """Resample 1-min candles (median spacing <= 90s) into 5-min OHLCV bars while preserving .attrs."""
+    if candles is None or candles.empty or "timestamp" not in candles.columns or len(candles) < 25:
+        return candles
+    ts_check = pd.to_datetime(candles["timestamp"], errors="coerce", utc=True)
+    diffs = ts_check.diff().dt.total_seconds().dropna()
+    if diffs.empty or float(diffs.median()) > 90.0:
+        return candles
+
+    work = candles.copy()
+    work["_ts"] = ts_check
+    agg = {"open": "first", "high": "max", "low": "min", "close": "last"}
+    if "volume" in work.columns:
+        agg["volume"] = lambda s: s.sum(min_count=1)
+    if "futures_volume" in work.columns:
+        agg["futures_volume"] = lambda s: s.sum(min_count=1)
+    if "is_complete" in work.columns:
+        agg["is_complete"] = "all"
+
+    res5 = (
+        work.dropna(subset=["_ts"])
+        .set_index("_ts")
+        .resample("5min")
+        .agg(agg)
+        .dropna(subset=["open", "high", "low", "close"])
+        .reset_index()
+        .rename(columns={"_ts": "timestamp"})
+    )
+    if len(res5) < 20:
+        return candles
+    res5.attrs = dict(getattr(candles, "attrs", {}))
+    return res5
+
 
 def apply_price_action_gate(
     candles: pd.DataFrame,
@@ -1530,9 +1564,9 @@ def _generate_ai_hook(index: str, direction: str, vix: float, alert_type: str = 
     async def fetch_hook():
         try:
             payload = {"model": "dolphin3:latest", "prompt": prompts.get(alert_type, prompts["target"]), "stream": False}
+            ollama_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/")
             async with aiohttp.ClientSession() as session:
-                ollama_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/")
-            async with session.post(f"{ollama_url}/api/generate", json=payload, timeout=5) as r:
+                async with session.post(f"{ollama_url}/api/generate", json=payload, timeout=5) as r:
                     if r.status == 200:
                         result = await r.json()
                         text = result.get("response", "").strip().replace('"', "")
@@ -3101,6 +3135,7 @@ class TechnicalBrain:
             "vol_surge": True, "bull_candle": True, "bear_candle": True,
             "pa_meta": {},
         }
+        candles = _ensure_5m_candles(candles)
         if candles.empty or len(candles) < 20:
             result["signal_type"] = "WARMUP"
             return result
@@ -3124,24 +3159,35 @@ class TechnicalBrain:
         loss  = (-delta.where(delta < 0, 0)).rolling(14, min_periods=5).mean()
         rsi   = float((100 - 100 / (1 + gain / (loss + 1e-9))).iloc[-1])
 
-        ema12  = c.ewm(span=12, adjust=False).mean()
-        ema26  = c.ewm(span=26, adjust=False).mean()
-        macd   = ema12 - ema26
-        macd_s = macd.ewm(span=9, adjust=False).mean()
-        macd_h = float((macd - macd_s).iloc[-1])
+        ema12       = c.ewm(span=12, adjust=False).mean()
+        ema26       = c.ewm(span=26, adjust=False).mean()
+        macd        = ema12 - ema26
+        macd_s      = macd.ewm(span=9, adjust=False).mean()
+        macd_h_ser  = macd - macd_s
+        macd_h      = float(macd_h_ser.iloc[-1])
+        macd_h_prev = float(macd_h_ser.iloc[-2]) if len(macd_h_ser) >= 2 else macd_h
 
         bb_mid = c.rolling(20, min_periods=5).mean()
         bb_std = c.rolling(20, min_periods=5).std() + 1e-9
         bb_pos = float(((c - (bb_mid - 2*bb_std)) / (4*bb_std)).clip(0,1).iloc[-1])
         bb_w   = float((4 * bb_std / bb_mid).iloc[-1])
 
-        vol = candles.get("volume", pd.Series([1]*len(c))).astype(float).fillna(0).replace(0, 1)
-        # Anchor VWAP to today's session only — use last 75 bars max (5-min × 75 = 6.25h covers full session)
-        _session_len = min(len(c), 75)
-        _c_s   = c.iloc[-_session_len:]
-        _vol_s = vol.iloc[-_session_len:]
-        vwap      = (_c_s * _vol_s).cumsum() / _vol_s.cumsum()
-        vwap_dist = float((_c_s - vwap).iloc[-1])
+        if "futures_volume" in candles.columns and candles["futures_volume"].notna().sum() >= 10:
+            vol = pd.to_numeric(candles["futures_volume"], errors="coerce").fillna(0.0).replace(0.0, 1.0)
+        else:
+            vol = candles.get("volume", pd.Series([1.0] * len(c), index=c.index)).astype(float).fillna(0.0).replace(0.0, 1.0)
+
+        # Anchor rolling VWAP to today's session (09:15 IST+) when timestamps exist; else last 75 5-min bars
+        _c_s, _vol_s = c.iloc[-min(len(c), 75):], vol.iloc[-min(len(c), 75):]
+        if "timestamp" in candles.columns:
+            _ts_v = pd.to_datetime(candles["timestamp"], errors="coerce", utc=True)
+            if _ts_v.notna().any():
+                _today_mask = _ts_v.dt.tz_convert(IST).dt.date == _ist_now().date()
+                if _today_mask.sum() >= 3:
+                    _c_s = c.loc[_today_mask]
+                    _vol_s = vol.loc[_today_mask]
+        vwap         = (_c_s * _vol_s).cumsum() / _vol_s.cumsum()
+        vwap_dist    = float((_c_s - vwap).iloc[-1])
         rolling_vwap = float(vwap.iloc[-1])
 
         ma5  = float(c.rolling(5).mean().iloc[-1])
@@ -3158,9 +3204,14 @@ class TechnicalBrain:
         gex_negative = inst_fresh and (gex < 0)   # Accelerating / trend regime
 
         # ── v9/v10/v11: Volume surge — bypass for flat/fake volume data ──────
-        vol_series = candles.get("volume", pd.Series([1]*len(c))).astype(float).fillna(0).replace(0, 1)
-        
-        if vol_series.max() == vol_series.min():
+        # ── Volume surge — uses active futures_volume when FUTURES_VOL_SURGE_ENABLED=true ──
+        _use_fut_vol = os.getenv("FUTURES_VOL_SURGE_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
+        if _use_fut_vol and "futures_volume" in candles.columns and candles["futures_volume"].notna().sum() >= 20:
+            vol_series = pd.to_numeric(candles["futures_volume"], errors="coerce").fillna(0.0)
+        else:
+            vol_series = candles.get("volume", pd.Series([1.0] * len(c), index=c.index)).astype(float).fillna(0.0).replace(0.0, 1.0)
+
+        if vol_series.max() == vol_series.min() or float(vol_series.tail(20).mean()) <= 0:
             vol_surge = True   # flat volume = index spot data, bypass the check
         else:
             vol_avg20 = float(vol_series.rolling(20, min_periods=5).mean().iloc[-1])
@@ -3175,8 +3226,12 @@ class TechnicalBrain:
 
         # ── Probability score ─────────────────────────────────────────────────
         # Lines 2782–2801: Rebalanced directional scoring
+        # ── Probability score (slope-aware MACD stops ±1.000 saturation on dying moves) ──
         score = 0.0
-        score += 0.60 if macd_h > 0 else -0.60
+        if macd_h > 0:
+            score += 0.60 if macd_h >= macd_h_prev else 0.25
+        else:
+            score -= 0.60 if macd_h <= macd_h_prev else 0.25
         score += 0.50 if ma5 > ma20  else -0.50
         if   rsi > 58: score += 0.30
         elif rsi < 42: score -= 0.30
@@ -3323,8 +3378,24 @@ class TechnicalBrain:
             prob = prob * 0.75
             vwap_gate_reason += "|vix_high_cut"
         
+        # ── Independent Regime Detector: ADX(14) + 10-bar Kaufman Efficiency Ratio ──
+        up_move   = h.diff()
+        down_move = -lo_s.diff()
+        plus_dm   = pd.Series(np.where((up_move > down_move) & (up_move > 0), up_move, 0.0), index=c.index)
+        minus_dm  = pd.Series(np.where((down_move > up_move) & (down_move > 0), down_move, 0.0), index=c.index)
+        atr_w     = tr.ewm(alpha=1 / 14, adjust=False, min_periods=5).mean().replace(0.0, np.nan)
+        plus_di   = 100.0 * plus_dm.ewm(alpha=1 / 14, adjust=False, min_periods=5).mean() / atr_w
+        minus_di  = 100.0 * minus_dm.ewm(alpha=1 / 14, adjust=False, min_periods=5).mean() / atr_w
+        dx        = (100.0 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0.0, np.nan)).fillna(0.0)
+        adx       = float(dx.ewm(alpha=1 / 14, adjust=False, min_periods=5).mean().iloc[-1])
+
+        er_len     = min(10, len(c) - 1)
+        net_change = abs(float(c.iloc[-1] - c.iloc[-1 - er_len]))
+        path_len   = float(c.diff().abs().tail(er_len).sum())
+        eff_ratio  = (net_change / path_len) if path_len > 0 else 0.0
+
         result["vwap_gate_reason"] = vwap_gate_reason
-        is_chop = bb_w < 0.015 and abs(prob) < CHOP_PROB_CEILING
+        is_chop = (adx < 18.0 and eff_ratio < 0.28) or (bb_w < 0.015 and abs(prob) < CHOP_PROB_CEILING)
 
         if is_chop:          regime = "CHOP"
         elif prob > 0.20:    regime = "BULL"
@@ -3376,6 +3447,8 @@ class TechnicalBrain:
                 "ma5_v_20" : round(ma5 - ma20, 2),
                 "pcr"      : round(pcr, 2),
                 "vix"      : round(vix, 1),
+                "adx"      : round(adx, 1),
+                "eff_ratio": round(eff_ratio, 3),
                 "is_chop"  : is_chop,
                 "price_action": pa_meta,
             "vwap_shadow": {
@@ -6967,6 +7040,7 @@ class DailySignalEngine:
                     )
                     continue
 
+                vix      = float(snap.get("vix") or self._last_vix)
                 analysis = TechnicalBrain.analyze(candles, snap)
                 prob     = analysis.get("prob", 0.0)
 
@@ -6986,16 +7060,12 @@ class DailySignalEngine:
                     _log.debug(f"[LIVE {idx_key}] Skipped — cooldown")
                     continue
 
-                if not self.monitor.can_open_correlated_slot(idx_key):
-                    _log.info(f"[LIVE {idx_key}] Skipped — correlated peer slot already active")
+                # Live scan handles fresh entries only; guarded reversals run in run_scan()
+                if self.monitor.get_active_direction(idx_key) is not None:
                     continue
 
-                active_dir = self.monitor.get_active_direction(idx_key)
-                if active_dir == analysis["direction"]:
-                    continue
-                if active_dir is not None and active_dir != analysis["direction"]:
-                    _log.info(f"[LIVE {idx_key}] Reversal — closing {active_dir}, skipping new entry this tick")
-                    self.monitor.close_active_reversal(idx_key)
+                if not self.monitor.can_open_correlated_slot(idx_key):
+                    _log.info(f"[LIVE {idx_key}] Skipped — correlated peer slot already active")
                     continue
 
                 # Preserve original 1-step ITM strike for Zero-to-Hero.
@@ -7268,7 +7338,7 @@ class DailySignalEngine:
                     )
                     continue
 
-                breakout_candles = candles.copy()
+                breakout_candles = _ensure_5m_candles(candles).copy()
                 breakout_candles["volume"] = pd.to_numeric(
                     breakout_candles["futures_volume"], errors="coerce"
                 )
