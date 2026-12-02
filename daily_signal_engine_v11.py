@@ -331,7 +331,7 @@ def apply_dual_vwap_gate(
     return adjusted_prob, True, reason
     
 def _ensure_5m_candles(candles: pd.DataFrame) -> pd.DataFrame:
-    """Resample 1-min candles (median spacing <= 90s) into 5-min OHLCV bars while preserving .attrs."""
+    """Resample 1-min candles (median spacing <= 90s) into completed 5-min OHLCV bars while preserving .attrs."""
     if candles is None or candles.empty or "timestamp" not in candles.columns or len(candles) < 25:
         return candles
     ts_check = pd.to_datetime(candles["timestamp"], errors="coerce", utc=True)
@@ -341,6 +341,9 @@ def _ensure_5m_candles(candles: pd.DataFrame) -> pd.DataFrame:
 
     work = candles.copy()
     work["_ts"] = ts_check
+    work = work.dropna(subset=["_ts"])
+    max_1m_ts = work["_ts"].max()
+
     agg = {"open": "first", "high": "max", "low": "min", "close": "last"}
     if "volume" in work.columns:
         agg["volume"] = lambda s: s.sum(min_count=1)
@@ -349,15 +352,18 @@ def _ensure_5m_candles(candles: pd.DataFrame) -> pd.DataFrame:
     if "is_complete" in work.columns:
         agg["is_complete"] = "all"
 
-    res5 = (
-        work.dropna(subset=["_ts"])
-        .set_index("_ts")
-        .resample("5min")
-        .agg(agg)
-        .dropna(subset=["open", "high", "low", "close"])
-        .reset_index()
-        .rename(columns={"_ts": "timestamp"})
-    )
+    grouped = work.set_index("_ts").resample("5min")
+    res5 = grouped.agg(agg)
+    counts = grouped["close"].count()
+    res5 = res5.dropna(subset=["open", "high", "low", "close"])
+
+    # Drop a trailing partial 5-min bucket (1-4 mins elapsed) so volume, wicks, and MACD use a closed 5m bar
+    if not res5.empty:
+        last_cnt = int(counts.loc[res5.index[-1]])
+        if last_cnt < 5 and (max_1m_ts.minute % 5) != 4:
+            res5 = res5.iloc[:-1]
+
+    res5 = res5.reset_index().rename(columns={"_ts": "timestamp"})
     if len(res5) < 20:
         return candles
     res5.attrs = dict(getattr(candles, "attrs", {}))
