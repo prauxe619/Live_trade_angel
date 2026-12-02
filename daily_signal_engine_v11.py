@@ -473,10 +473,10 @@ def apply_price_action_gate(
             mult *= 1.04
             tags.append("pa_candle_ok")
         elif reject_wick >= 0.50:
-            mult *= 0.88          # was 0.90
+            mult *= 0.88
             tags.append("pa_wick_reject")
         elif not aligned_candle:
-            mult *= 0.92          # was 0.95
+            mult *= 0.92
             tags.append("pa_counter_candle")
 
     # ── Pillar 2: 15-Min Opening Range (ORH/ORL) & 20-Bar Structural Levels ───
@@ -508,6 +508,7 @@ def apply_price_action_gate(
     orl = float(or_df["low"].astype(float).min())
     prior_20_high = float(h.iloc[-21:-1].max()) if len(h) >= 21 else float(h.iloc[:-1].max())
     prior_20_low = float(lo.iloc[-21:-1].min()) if len(lo) >= 21 else float(lo.iloc[:-1].min())
+
     prior_20_close_high = float(c.iloc[-21:-1].max()) if len(c) >= 21 else float(c.iloc[:-1].max())
     prior_20_close_low = float(c.iloc[-21:-1].min()) if len(c) >= 21 else float(c.iloc[:-1].min())
 
@@ -591,7 +592,7 @@ def apply_price_action_gate(
     # ── Pillar 5: Pullback / Spike-Chase Extension vs EMA ─────────────────────
     ema_val = float(c.ewm(span=ema_period, adjust=False).mean().iloc[-1])
     signed_ema_atr = ((spot - ema_val) if direction == "CE" else (ema_val - spot)) / atr_safe
-    if 0.0 <= signed_ema_atr <= 1.5:
+    if 0.0 <= signed_ema_atr <= 1.5 and aligned_candle and reject_wick <= 0.35:
         mult *= 1.03
         tags.append("pa_healthy_pullback")
     elif signed_ema_atr > 2.2:
@@ -671,10 +672,10 @@ def apply_price_action_gate(
             bull_sweep = True
 
     if direction == "CE" and bear_sweep:
-        mult *= 0.86          # was 0.90
+        mult *= 0.86
         tags.append("pa_trap_bear_sweep_against")
     elif direction == "PE" and bull_sweep:
-        mult *= 0.86          # was 0.90
+        mult *= 0.86
         tags.append("pa_trap_bull_sweep_against")
     elif (direction == "PE" and bear_sweep) or (direction == "CE" and bull_sweep):
         mult *= (1.06 if gex_positive else 1.04)
@@ -700,6 +701,11 @@ def apply_price_action_gate(
                 if setup is None:
                     setup = "COMPRESSION_BREAKOUT"
                 tags.append("pa_setup_compression_bk")
+
+    # Hard ceiling on exhausted afternoon moves unless breaking out cleanly
+    if extended and not is_clean_breakout and (_ist_now().hour + _ist_now().minute / 60.0) >= 13.0:
+        mult = min(mult, 0.78)
+        tags.append("pa_pm_hard_cap")
 
     mult = float(np.clip(mult, min_mult, max_mult))
     adjusted_prob = float(np.clip(base_prob * mult, -1.0, 1.0))
@@ -1352,8 +1358,8 @@ async def _async_tq_worker():
 
 
 def _is_valid_entry_window(now_hm: str) -> bool:
-    """Matches Prime Window 1 (09:36-10:46) and Prime Window 2 (13:36-14:31)."""
-    return ("09:35" <= now_hm <= "11:05") or ("13:36" <= now_hm <= "14:35")
+    """Matches Prime Window 1 (10:05-11:05) and Prime Window 2 (13:36-14:35)."""
+    return ("10:05" <= now_hm <= "11:05") or ("13:36" <= now_hm <= "14:35")
 
 def _tq_runner():
     asyncio.run(_async_tq_worker())
@@ -5480,6 +5486,22 @@ class TargetMonitor:
                     return sig.direction
         return None
 
+    def can_open_correlated_slot(self, index_key: str) -> bool:
+        """Allow max 2 active intraday positions: 1 from {NIFTY, SENSEX} and 1 from {BANKNIFTY, FINNIFTY}."""
+        max_total = max(1, int(os.getenv("MAX_CONCURRENT_INTRADAY_TRADES", "2")))
+        peer_group = {"NIFTY", "SENSEX"} if index_key in {"NIFTY", "SENSEX"} else {"BANKNIFTY", "FINNIFTY"}
+        with self._lock:
+            active_indices = {
+                sig.index_key
+                for sig in self._signals.values()
+                if sig.active and not sig.is_free_signal and sig.signal_type != "SWING"
+            }
+        if len(active_indices) >= max_total:
+            return False
+        if active_indices & peer_group:
+            return False
+        return True
+
     def close_active_reversal(self, index_key: str):
         with self._lock:
             signals = list(self._signals.values())
@@ -5995,6 +6017,13 @@ class DailySignalEngine:
                 )
                 return False
 
+            if not self.monitor.can_open_correlated_slot(idx_key):
+                _log.info(
+                    "[STRONG BK %s] Blocked: correlated peer slot already active",
+                    idx_key,
+                )
+                return False
+
             # 3. Reuse existing cooldown.
             if not self._strong_breakout_cooldown_ok(idx_key):
                 _log.info(
@@ -6456,6 +6485,7 @@ class DailySignalEngine:
                 # ── VIP: Sniper ───────────────────────────────────────────────
                 # 🔥 REVERSAL FIX: Reversals bypass 90m fresh-entry cooldown (already gated by 15m hold & 30m rev cooldown)
                 if sniper["active"] and not sniper_blocked \
+                    and (is_reversal or self.monitor.can_open_correlated_slot(idx_key)) \
                     and (self._sniper_cooldown_ok(idx_key) or is_reversal) \
                     and (abs(analysis["prob"]) >= min_required_prob or (is_reversal and abs(analysis["prob"]) >= (min_required_prob - 0.05))):
 
@@ -6954,6 +6984,10 @@ class DailySignalEngine:
 
                 if not self._sniper_cooldown_ok(idx_key):
                     _log.debug(f"[LIVE {idx_key}] Skipped — cooldown")
+                    continue
+
+                if not self.monitor.can_open_correlated_slot(idx_key):
+                    _log.info(f"[LIVE {idx_key}] Skipped — correlated peer slot already active")
                     continue
 
                 active_dir = self.monitor.get_active_direction(idx_key)

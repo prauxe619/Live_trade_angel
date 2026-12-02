@@ -395,6 +395,43 @@ def apply_price_action_gate(
     setup: Optional[str] = None
 
     spot = float(spot)
+
+    # If fed 1-min PostgreSQL bars (median spacing <= 90s), aggregate to 5-min for PA structure
+    # so EMA(20), wicks, swings, and ATR are evaluated on true 5-min candles.
+    if "timestamp" in candles.columns and len(candles) >= 25:
+        _ts_check = pd.to_datetime(candles["timestamp"], errors="coerce", utc=True)
+        _diffs = _ts_check.diff().dt.total_seconds().dropna()
+        if not _diffs.empty and float(_diffs.median()) <= 90.0:
+            _work = candles.copy()
+            _work["_ts"] = _ts_check
+            _agg = {"open": "first", "high": "max", "low": "min", "close": "last"}
+            if "volume" in _work.columns:
+                _agg["volume"] = "sum"
+            if "futures_volume" in _work.columns:
+                _agg["futures_volume"] = "sum"
+            _res5 = (
+                _work.dropna(subset=["_ts"])
+                .set_index("_ts")
+                .resample("5min")
+                .agg(_agg)
+                .dropna(subset=["open", "high", "low", "close"])
+                .reset_index()
+                .rename(columns={"_ts": "timestamp"})
+            )
+            if len(_res5) >= 20:
+                candles = _res5
+                _tr5 = pd.concat(
+                    [
+                        candles["high"].astype(float) - candles["low"].astype(float),
+                        (candles["high"].astype(float) - candles["close"].astype(float).shift()).abs(),
+                        (candles["low"].astype(float) - candles["close"].astype(float).shift()).abs(),
+                    ],
+                    axis=1,
+                ).max(axis=1)
+                _atr5 = float(_tr5.rolling(14, min_periods=5).mean().iloc[-1])
+                if math.isfinite(_atr5) and _atr5 > 0:
+                    atr = _atr5
+
     o = candles["open"].astype(float)
     h = candles["high"].astype(float)
     lo = candles["low"].astype(float)
@@ -436,10 +473,10 @@ def apply_price_action_gate(
             mult *= 1.04
             tags.append("pa_candle_ok")
         elif reject_wick >= 0.50:
-            mult *= 0.90
+            mult *= 0.88
             tags.append("pa_wick_reject")
         elif not aligned_candle:
-            mult *= 0.95
+            mult *= 0.92
             tags.append("pa_counter_candle")
 
     # ── Pillar 2: 15-Min Opening Range (ORH/ORL) & 20-Bar Structural Levels ───
@@ -472,25 +509,29 @@ def apply_price_action_gate(
     prior_20_high = float(h.iloc[-21:-1].max()) if len(h) >= 21 else float(h.iloc[:-1].max())
     prior_20_low = float(lo.iloc[-21:-1].min()) if len(lo) >= 21 else float(lo.iloc[:-1].min())
 
+    prior_20_close_high = float(c.iloc[-21:-1].max()) if len(c) >= 21 else float(c.iloc[:-1].max())
+    prior_20_close_low = float(c.iloc[-21:-1].min()) if len(c) >= 21 else float(c.iloc[:-1].min())
+
     broke_20_level = False
     if direction == "CE":
-        broke_20_level = last_c >= prior_20_high
+        broke_20_level = (last_c >= prior_20_high) or (aligned_candle and last_c > prior_20_close_high)
         if spot > orh and broke_20_level:
             mult *= 1.05
             tags.append("pa_breakout_high")
         elif orl <= spot <= orh and not (aligned_candle and body_ratio >= 0.50):
-            mult *= 0.94
+            mult *= 0.92
             tags.append("pa_inside_or")
     else:
-        broke_20_level = last_c <= prior_20_low
+        broke_20_level = (last_c <= prior_20_low) or (aligned_candle and last_c < prior_20_close_low)
         if spot < orl and broke_20_level:
             mult *= 1.05
             tags.append("pa_breakout_low")
         elif orl <= spot <= orh and not (aligned_candle and body_ratio >= 0.50):
-            mult *= 0.94
+            mult *= 0.92
             tags.append("pa_inside_or")
 
-    is_clean_breakout = strong_aligned_bar and broke_20_level
+    # Active directional expansion (not a stalling/wick-rejected bar)
+    is_clean_breakout = aligned_candle and reject_wick < 0.45 and broke_20_level
 
     # ── Pillar 3: Market Structure (HH/HL vs LH/LL across last 20 bars) ───────
     recent_h, prev_h = float(h.iloc[-10:].max()), float(h.iloc[-20:-10].max())
@@ -551,7 +592,7 @@ def apply_price_action_gate(
     # ── Pillar 5: Pullback / Spike-Chase Extension vs EMA ─────────────────────
     ema_val = float(c.ewm(span=ema_period, adjust=False).mean().iloc[-1])
     signed_ema_atr = ((spot - ema_val) if direction == "CE" else (ema_val - spot)) / atr_safe
-    if 0.0 <= signed_ema_atr <= 1.5:
+    if 0.0 <= signed_ema_atr <= 1.5 and aligned_candle and reject_wick <= 0.35:
         mult *= 1.03
         tags.append("pa_healthy_pullback")
     elif signed_ema_atr > 2.2:
@@ -631,10 +672,10 @@ def apply_price_action_gate(
             bull_sweep = True
 
     if direction == "CE" and bear_sweep:
-        mult *= 0.90
+        mult *= 0.86
         tags.append("pa_trap_bear_sweep_against")
     elif direction == "PE" and bull_sweep:
-        mult *= 0.90
+        mult *= 0.86
         tags.append("pa_trap_bull_sweep_against")
     elif (direction == "PE" and bear_sweep) or (direction == "CE" and bull_sweep):
         mult *= (1.06 if gex_positive else 1.04)
@@ -660,6 +701,11 @@ def apply_price_action_gate(
                 if setup is None:
                     setup = "COMPRESSION_BREAKOUT"
                 tags.append("pa_setup_compression_bk")
+
+    # Hard ceiling on exhausted afternoon moves unless breaking out cleanly
+    if extended and not is_clean_breakout and (_ist_now().hour + _ist_now().minute / 60.0) >= 13.0:
+        mult = min(mult, 0.78)
+        tags.append("pa_pm_hard_cap")
 
     mult = float(np.clip(mult, min_mult, max_mult))
     adjusted_prob = float(np.clip(base_prob * mult, -1.0, 1.0))
@@ -1312,8 +1358,8 @@ async def _async_tq_worker():
 
 
 def _is_valid_entry_window(now_hm: str) -> bool:
-    """Matches Prime Window 1 (09:36-10:46) and Prime Window 2 (13:36-14:31)."""
-    return ("09:35" <= now_hm <= "11:05") or ("13:36" <= now_hm <= "14:35")
+    """Matches Prime Window 1 (10:05-11:05) and Prime Window 2 (13:36-14:35)."""
+    return ("10:05" <= now_hm <= "11:05") or ("13:36" <= now_hm <= "14:35")
 
 def _tq_runner():
     asyncio.run(_async_tq_worker())
@@ -2286,7 +2332,7 @@ class SignalDataFetcher:
                 df["volume"] = 0
             if len(df) < 6:
                 return empty
-            return df.tail(120).reset_index(drop=True)
+            return df.tail(400).reset_index(drop=True)
         except Exception as exc:
             _log.warning(f"Rejected malformed snapshot candles: {exc}")
             return empty
@@ -2315,7 +2361,7 @@ class SignalDataFetcher:
                           AND is_complete = TRUE
                           AND UPPER(quality_status) = 'VALID'
                         ORDER BY ts DESC
-                        LIMIT 120
+                        LIMIT 400
                     """, (index_key,))
 
                     rows = cur.fetchall()
@@ -2506,6 +2552,7 @@ class SignalDataFetcher:
                         # 🔧 TIMEFRAME FIX: Resample 1-min API data to 5-min to match JSON lookbacks
                         for col in ("open", "high", "low", "close", "volume"):
                             df[col] = pd.to_numeric(df[col], errors="coerce")
+                        df["volume"] = df["volume"].fillna(0.0)
                         df = df.dropna(subset=["timestamp", "open", "high", "low", "close"])
                         df = df[(df[["open", "high", "low", "close"]] > 0).all(axis=1)]
                         df = df[(df["high"] >= df[["open", "close", "low"]].max(axis=1)) &
@@ -3088,7 +3135,7 @@ class TechnicalBrain:
         bb_pos = float(((c - (bb_mid - 2*bb_std)) / (4*bb_std)).clip(0,1).iloc[-1])
         bb_w   = float((4 * bb_std / bb_mid).iloc[-1])
 
-        vol = candles.get("volume", pd.Series([1]*len(c))).astype(float).replace(0, 1)
+        vol = candles.get("volume", pd.Series([1]*len(c))).astype(float).fillna(0).replace(0, 1)
         # Anchor VWAP to today's session only — use last 75 bars max (5-min × 75 = 6.25h covers full session)
         _session_len = min(len(c), 75)
         _c_s   = c.iloc[-_session_len:]
@@ -3111,7 +3158,7 @@ class TechnicalBrain:
         gex_negative = inst_fresh and (gex < 0)   # Accelerating / trend regime
 
         # ── v9/v10/v11: Volume surge — bypass for flat/fake volume data ──────
-        vol_series = candles.get("volume", pd.Series([1]*len(c))).astype(float).replace(0, 1)
+        vol_series = candles.get("volume", pd.Series([1]*len(c))).astype(float).fillna(0).replace(0, 1)
         
         if vol_series.max() == vol_series.min():
             vol_surge = True   # flat volume = index spot data, bypass the check
@@ -5439,6 +5486,22 @@ class TargetMonitor:
                     return sig.direction
         return None
 
+    def can_open_correlated_slot(self, index_key: str) -> bool:
+        """Allow max 2 active intraday positions: 1 from {NIFTY, SENSEX} and 1 from {BANKNIFTY, FINNIFTY}."""
+        max_total = max(1, int(os.getenv("MAX_CONCURRENT_INTRADAY_TRADES", "2")))
+        peer_group = {"NIFTY", "SENSEX"} if index_key in {"NIFTY", "SENSEX"} else {"BANKNIFTY", "FINNIFTY"}
+        with self._lock:
+            active_indices = {
+                sig.index_key
+                for sig in self._signals.values()
+                if sig.active and not sig.is_free_signal and sig.signal_type != "SWING"
+            }
+        if len(active_indices) >= max_total:
+            return False
+        if active_indices & peer_group:
+            return False
+        return True
+
     def close_active_reversal(self, index_key: str):
         with self._lock:
             signals = list(self._signals.values())
@@ -5954,6 +6017,13 @@ class DailySignalEngine:
                 )
                 return False
 
+            if not self.monitor.can_open_correlated_slot(idx_key):
+                _log.info(
+                    "[STRONG BK %s] Blocked: correlated peer slot already active",
+                    idx_key,
+                )
+                return False
+
             # 3. Reuse existing cooldown.
             if not self._strong_breakout_cooldown_ok(idx_key):
                 _log.info(
@@ -6307,6 +6377,8 @@ class DailySignalEngine:
                 elif signal_prob < entry_floor and analysis["signal_type"] in ["SNIPER", "SCALP"]:
                     _log.info(f"⚠️ Signal blocked for {idx_key}: Prob {signal_prob:.3f} < {entry_floor:.3f} threshold")
                     analysis["signal_type"] = "HOLD"
+                elif is_potential_reversal and is_valid_time and signal_prob >= entry_floor and analysis["signal_type"] == "SCALP":
+                    analysis["signal_type"] = "SNIPER"
 
                 sniper     = self.strategy.sniper(analysis, snap, idx_key)
 
@@ -6413,6 +6485,7 @@ class DailySignalEngine:
                 # ── VIP: Sniper ───────────────────────────────────────────────
                 # 🔥 REVERSAL FIX: Reversals bypass 90m fresh-entry cooldown (already gated by 15m hold & 30m rev cooldown)
                 if sniper["active"] and not sniper_blocked \
+                    and (is_reversal or self.monitor.can_open_correlated_slot(idx_key)) \
                     and (self._sniper_cooldown_ok(idx_key) or is_reversal) \
                     and (abs(analysis["prob"]) >= min_required_prob or (is_reversal and abs(analysis["prob"]) >= (min_required_prob - 0.05))):
 
@@ -6911,6 +6984,10 @@ class DailySignalEngine:
 
                 if not self._sniper_cooldown_ok(idx_key):
                     _log.debug(f"[LIVE {idx_key}] Skipped — cooldown")
+                    continue
+
+                if not self.monitor.can_open_correlated_slot(idx_key):
+                    _log.info(f"[LIVE {idx_key}] Skipped — correlated peer slot already active")
                     continue
 
                 active_dir = self.monitor.get_active_direction(idx_key)
