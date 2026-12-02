@@ -658,10 +658,19 @@ class AngelOneBroker:
                     )
     
                 data = response.get("data")
-    
+
+                # Angel One SmartAPI returns {"status": True, "message": "SUCCESS", "errorcode": "", "data": None}
+                # when no orders have been placed yet for the trading session.
+                if (
+                    data is None
+                    and str(response.get("errorcode") or "").strip() == ""
+                    and str(response.get("message") or "").strip().upper() in {"", "SUCCESS"}
+                ):
+                    data = []
+
                 if not isinstance(data, list):
                     raise BrokerSafetyError(
-                        "Order book response is not a confirmed list"
+                        f"Order book response is not a confirmed list: {response!r}"
                     )
     
                 if any(not isinstance(row, dict) for row in data):
