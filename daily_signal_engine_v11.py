@@ -330,45 +330,6 @@ def apply_dual_vwap_gate(
 
     return adjusted_prob, True, reason
     
-def _ensure_5m_candles(candles: pd.DataFrame) -> pd.DataFrame:
-    """Resample 1-min candles (median spacing <= 90s) into completed 5-min OHLCV bars while preserving .attrs."""
-    if candles is None or candles.empty or "timestamp" not in candles.columns or len(candles) < 25:
-        return candles
-    ts_check = pd.to_datetime(candles["timestamp"], errors="coerce", utc=True)
-    diffs = ts_check.diff().dt.total_seconds().dropna()
-    if diffs.empty or float(diffs.median()) > 90.0:
-        return candles
-
-    work = candles.copy()
-    work["_ts"] = ts_check
-    work = work.dropna(subset=["_ts"])
-    max_1m_ts = work["_ts"].max()
-
-    agg = {"open": "first", "high": "max", "low": "min", "close": "last"}
-    if "volume" in work.columns:
-        agg["volume"] = lambda s: s.sum(min_count=1)
-    if "futures_volume" in work.columns:
-        agg["futures_volume"] = lambda s: s.sum(min_count=1)
-    if "is_complete" in work.columns:
-        agg["is_complete"] = "all"
-
-    grouped = work.set_index("_ts").resample("5min")
-    res5 = grouped.agg(agg)
-    counts = grouped["close"].count()
-    res5 = res5.dropna(subset=["open", "high", "low", "close"])
-
-    # Drop a trailing partial 5-min bucket (1-4 mins elapsed) so volume, wicks, and MACD use a closed 5m bar
-    if not res5.empty:
-        last_cnt = int(counts.loc[res5.index[-1]])
-        if last_cnt < 5 and (max_1m_ts.minute % 5) != 4:
-            res5 = res5.iloc[:-1]
-
-    res5 = res5.reset_index().rename(columns={"_ts": "timestamp"})
-    if len(res5) < 20:
-        return candles
-    res5.attrs = dict(getattr(candles, "attrs", {}))
-    return res5
-
 
 def apply_price_action_gate(
     candles: pd.DataFrame,
@@ -3141,7 +3102,6 @@ class TechnicalBrain:
             "vol_surge": True, "bull_candle": True, "bear_candle": True,
             "pa_meta": {},
         }
-        candles = _ensure_5m_candles(candles)
         if candles.empty or len(candles) < 20:
             result["signal_type"] = "WARMUP"
             return result
@@ -3165,13 +3125,11 @@ class TechnicalBrain:
         loss  = (-delta.where(delta < 0, 0)).rolling(14, min_periods=5).mean()
         rsi   = float((100 - 100 / (1 + gain / (loss + 1e-9))).iloc[-1])
 
-        ema12       = c.ewm(span=12, adjust=False).mean()
-        ema26       = c.ewm(span=26, adjust=False).mean()
-        macd        = ema12 - ema26
-        macd_s      = macd.ewm(span=9, adjust=False).mean()
-        macd_h_ser  = macd - macd_s
-        macd_h      = float(macd_h_ser.iloc[-1])
-        macd_h_prev = float(macd_h_ser.iloc[-2]) if len(macd_h_ser) >= 2 else macd_h
+        ema12  = c.ewm(span=12, adjust=False).mean()
+        ema26  = c.ewm(span=26, adjust=False).mean()
+        macd   = ema12 - ema26
+        macd_s = macd.ewm(span=9, adjust=False).mean()
+        macd_h = float((macd - macd_s).iloc[-1])
 
         bb_mid = c.rolling(20, min_periods=5).mean()
         bb_std = c.rolling(20, min_periods=5).std() + 1e-9
@@ -3234,10 +3192,7 @@ class TechnicalBrain:
         # Lines 2782–2801: Rebalanced directional scoring
         # ── Probability score (slope-aware MACD stops ±1.000 saturation on dying moves) ──
         score = 0.0
-        if macd_h > 0:
-            score += 0.60 if macd_h >= macd_h_prev else 0.25
-        else:
-            score -= 0.60 if macd_h <= macd_h_prev else 0.25
+        score += 0.60 if macd_h > 0 else -0.60
         score += 0.50 if ma5 > ma20  else -0.50
         if   rsi > 58: score += 0.30
         elif rsi < 42: score -= 0.30
@@ -3385,23 +3340,8 @@ class TechnicalBrain:
             vwap_gate_reason += "|vix_high_cut"
         
         # ── Independent Regime Detector: ADX(14) + 10-bar Kaufman Efficiency Ratio ──
-        up_move   = h.diff()
-        down_move = -lo_s.diff()
-        plus_dm   = pd.Series(np.where((up_move > down_move) & (up_move > 0), up_move, 0.0), index=c.index)
-        minus_dm  = pd.Series(np.where((down_move > up_move) & (down_move > 0), down_move, 0.0), index=c.index)
-        atr_w     = tr.ewm(alpha=1 / 14, adjust=False, min_periods=5).mean().replace(0.0, np.nan)
-        plus_di   = 100.0 * plus_dm.ewm(alpha=1 / 14, adjust=False, min_periods=5).mean() / atr_w
-        minus_di  = 100.0 * minus_dm.ewm(alpha=1 / 14, adjust=False, min_periods=5).mean() / atr_w
-        dx        = (100.0 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0.0, np.nan)).fillna(0.0)
-        adx       = float(dx.ewm(alpha=1 / 14, adjust=False, min_periods=5).mean().iloc[-1])
-
-        er_len     = min(10, len(c) - 1)
-        net_change = abs(float(c.iloc[-1] - c.iloc[-1 - er_len]))
-        path_len   = float(c.diff().abs().tail(er_len).sum())
-        eff_ratio  = (net_change / path_len) if path_len > 0 else 0.0
-
         result["vwap_gate_reason"] = vwap_gate_reason
-        is_chop = (adx < 18.0 and eff_ratio < 0.28) or (bb_w < 0.015 and abs(prob) < CHOP_PROB_CEILING)
+        is_chop = bb_w < 0.015 and abs(prob) < CHOP_PROB_CEILING
 
         if is_chop:          regime = "CHOP"
         elif prob > 0.20:    regime = "BULL"
@@ -3453,8 +3393,6 @@ class TechnicalBrain:
                 "ma5_v_20" : round(ma5 - ma20, 2),
                 "pcr"      : round(pcr, 2),
                 "vix"      : round(vix, 1),
-                "adx"      : round(adx, 1),
-                "eff_ratio": round(eff_ratio, 3),
                 "is_chop"  : is_chop,
                 "price_action": pa_meta,
             "vwap_shadow": {
@@ -7344,7 +7282,7 @@ class DailySignalEngine:
                     )
                     continue
 
-                breakout_candles = _ensure_5m_candles(candles).copy()
+                breakout_candles = candles.copy()
                 breakout_candles["volume"] = pd.to_numeric(
                     breakout_candles["futures_volume"], errors="coerce"
                 )
