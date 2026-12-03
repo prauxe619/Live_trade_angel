@@ -1359,8 +1359,8 @@ async def _async_tq_worker():
 
 
 def _is_valid_entry_window(now_hm: str) -> bool:
-    """Matches Prime Window 1 (10:00-11:05) and Prime Window 2 (13:36-14:35)."""
-    return ("10:00" <= now_hm <= "11:05") or ("13:36" <= now_hm <= "14:35")
+    """Matches Opening Range Breakout (09:35+) and Afternoon session."""
+    return ("09:35" <= now_hm <= "11:05") or ("13:36" <= now_hm <= "14:35")
 
 def _tq_runner():
     asyncio.run(_async_tq_worker())
