@@ -722,6 +722,230 @@ def apply_price_action_gate(
     }
     return adjusted_prob, meta
 
+# ══════════════════════════════════════════════════════════════════════════════
+#  PURE TECHNICAL REGIME (5m KER10 + ADX14) & PRICE-ACTION SHOCK DETECTOR
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _resample_5m_ohlc(candles: pd.DataFrame) -> pd.DataFrame:
+    """Aggregate 1-min Postgres bars to 5-min OHLC; pass through if already >=5m."""
+    if candles is None or candles.empty or "timestamp" not in candles.columns or len(candles) < 10:
+        return candles
+    ts = pd.to_datetime(candles["timestamp"], errors="coerce", utc=True)
+    diffs = ts.diff().dt.total_seconds().dropna()
+    if diffs.empty or float(diffs.median()) > 90.0:
+        return candles
+
+    work = candles.copy()
+    work["_ts"] = ts
+    agg = {"open": "first", "high": "max", "low": "min", "close": "last"}
+    if "volume" in work.columns:
+        agg["volume"] = "sum"
+    if "futures_volume" in work.columns:
+        agg["futures_volume"] = "sum"
+
+    res5 = (
+        work.dropna(subset=["_ts"])
+        .set_index("_ts")
+        .resample("5min")
+        .agg(agg)
+        .dropna(subset=["open", "high", "low", "close"])
+        .reset_index()
+        .rename(columns={"_ts": "timestamp"})
+    )
+    return res5 if len(res5) >= 15 else candles
+
+
+def compute_regime_metrics(candles: pd.DataFrame) -> dict:
+    """
+    Independent 5-minute trend vs. chop detector:
+      - 10-bar Kaufman Efficiency Ratio (fast path-efficiency check)
+      - Wilder ADX(14) (trend strength)
+      - 20-bar 5m Bollinger width (range compression)
+    """
+    gate_on = os.getenv("REGIME_GATE_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
+    out = {
+        "valid": False,
+        "adx14": None,
+        "ker10": None,
+        "bb_w_5m": None,
+        "atr14_5m": None,
+        "independent_regime": "NEUTRAL",
+        "raw_mult": 1.0,
+        "applied_mult": 1.0,
+        "gate_enabled": gate_on,
+    }
+    if candles is None or candles.empty:
+        return out
+
+    df5 = _resample_5m_ohlc(candles)
+    if df5 is None or len(df5) < 16:
+        return out
+
+    h = pd.to_numeric(df5["high"], errors="coerce")
+    lo = pd.to_numeric(df5["low"], errors="coerce")
+    c = pd.to_numeric(df5["close"], errors="coerce")
+    if c.isna().any():
+        return out
+
+    # 10-bar Kaufman Efficiency Ratio
+    net_move = abs(float(c.iloc[-1]) - float(c.iloc[-11]))
+    path_len = float(c.diff().abs().iloc[-10:].sum())
+    ker10 = float(np.clip((net_move / path_len) if path_len > 1e-9 else 0.0, 0.0, 1.0))
+
+    # Wilder ATR(14) & ADX(14) on 5m bars
+    prev_c = c.shift(1)
+    tr = pd.concat([(h - lo), (h - prev_c).abs(), (lo - prev_c).abs()], axis=1).max(axis=1)
+    up_move = h.diff()
+    down_move = -lo.diff()
+    plus_dm = pd.Series(np.where((up_move > down_move) & (up_move > 0), up_move, 0.0), index=df5.index)
+    minus_dm = pd.Series(np.where((down_move > up_move) & (down_move > 0), down_move, 0.0), index=df5.index)
+
+    alpha = 1.0 / 14.0
+    atr14 = tr.ewm(alpha=alpha, adjust=False).mean()
+    plus_di = 100.0 * (plus_dm.ewm(alpha=alpha, adjust=False).mean() / (atr14 + 1e-9))
+    minus_di = 100.0 * (minus_dm.ewm(alpha=alpha, adjust=False).mean() / (atr14 + 1e-9))
+    dx = 100.0 * (plus_di - minus_di).abs() / (plus_di + minus_di + 1e-9)
+    adx14 = float(dx.ewm(alpha=alpha, adjust=False).mean().iloc[-1])
+    atr14_val = float(atr14.iloc[-1])
+
+    bb_mid = c.rolling(20, min_periods=10).mean()
+    bb_std = c.rolling(20, min_periods=10).std()
+    bb_w_5m = float((4.0 * bb_std.iloc[-1]) / max(float(bb_mid.iloc[-1]), 1e-9))
+
+    if not all(math.isfinite(x) for x in (ker10, adx14, atr14_val, bb_w_5m)):
+        return out
+
+    if (ker10 < 0.25 and adx14 < 18.0) or ker10 < 0.18:
+        ind_regime = "CHOP"
+        raw_mult = float(os.getenv("REGIME_CHOP_MULT", "0.90"))
+    elif (ker10 >= 0.35 and adx14 >= 22.0) or ker10 >= 0.48:
+        ind_regime = "TREND"
+        raw_mult = float(os.getenv("REGIME_TREND_MULT", "1.05"))
+    else:
+        ind_regime = "NEUTRAL"
+        raw_mult = 1.0
+
+    out.update({
+        "valid": True,
+        "adx14": round(adx14, 2),
+        "ker10": round(ker10, 3),
+        "bb_w_5m": round(bb_w_5m, 5),
+        "atr14_5m": round(atr14_val, 2),
+        "independent_regime": ind_regime,
+        "raw_mult": round(raw_mult, 3),
+        "applied_mult": round(raw_mult, 3) if gate_on else 1.0,
+    })
+    return out
+
+
+def detect_market_shock(
+    candles: pd.DataFrame,
+    vix: float,
+    session_open_vix: float = 0.0,
+) -> dict:
+    """
+    Pure price-action & volatility shock detector (replaces event calendars):
+      1. Single 5m bar spike >= SHOCK_ATR_MULT (default 3.0) * prior ATR(14)
+      2. 2-bar opposite-direction whipsaw (both >= 1.8 * prior ATR)
+      3. Dual-sided rejection wick bar (>= 2.0 * ATR and both wicks >= 35%)
+      4. Intraday India VIX jump >= SHOCK_VIX_JUMP_PCT (default 8.0%) from open
+      5. Overnight opening gap >= SHOCK_GAP_PCT (default 1.0%) -> +0.05 prob bump until 09:50 IST
+    Pauses NEW entries only; never tightens stops on open positions.
+    """
+    atr_mult = float(os.getenv("SHOCK_ATR_MULT", "3.0"))
+    whipsaw_mult = float(os.getenv("SHOCK_WHIPSAW_ATR_MULT", "1.8"))
+    vix_jump_pct = float(os.getenv("SHOCK_VIX_JUMP_PCT", "8.0"))
+    gap_pct_thresh = float(os.getenv("SHOCK_GAP_PCT", "1.0"))
+    enabled = os.getenv("SHOCK_PAUSE_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
+
+    reasons: list[str] = []
+    out = {
+        "enabled": enabled,
+        "shock_active": False,
+        "reason": "none",
+        "bar_atr_ratio": 0.0,
+        "vix_intraday_chg_pct": 0.0,
+        "opening_gap_pct": 0.0,
+        "prob_bump": 0.0,
+    }
+
+    # 1. Intraday VIX spike
+    if session_open_vix and session_open_vix > 0 and vix and vix > 0:
+        vix_chg = ((float(vix) - float(session_open_vix)) / float(session_open_vix)) * 100.0
+        out["vix_intraday_chg_pct"] = round(vix_chg, 2)
+        if vix_chg >= vix_jump_pct:
+            out["shock_active"] = True
+            reasons.append(f"vix_jump_{vix_chg:.1f}pct")
+
+    if candles is not None and not candles.empty:
+        df5 = _resample_5m_ohlc(candles)
+        if df5 is not None and len(df5) >= 16:
+            o = pd.to_numeric(df5["open"], errors="coerce")
+            h = pd.to_numeric(df5["high"], errors="coerce")
+            lo = pd.to_numeric(df5["low"], errors="coerce")
+            c = pd.to_numeric(df5["close"], errors="coerce")
+            tr = pd.concat([(h - lo), (h - c.shift(1)).abs(), (lo - c.shift(1)).abs()], axis=1).max(axis=1)
+
+            # Exclude shock bars from their own ATR baseline
+            prior_atr_1 = float(tr.iloc[:-1].rolling(14, min_periods=5).mean().iloc[-1])
+            prior_atr_2 = float(tr.iloc[:-2].rolling(14, min_periods=5).mean().iloc[-1])
+
+            last_o, last_h, last_l, last_c = float(o.iloc[-1]), float(h.iloc[-1]), float(lo.iloc[-1]), float(c.iloc[-1])
+            prev_o, prev_h, prev_l, prev_c = float(o.iloc[-2]), float(h.iloc[-2]), float(lo.iloc[-2]), float(c.iloc[-2])
+            last_rng = last_h - last_l
+            prev_rng = prev_h - prev_l
+
+            # 2. Single-bar spike & dual-sided rejection whipsaw
+            if math.isfinite(prior_atr_1) and prior_atr_1 > 0 and math.isfinite(last_rng) and last_rng > 0:
+                ratio = last_rng / prior_atr_1
+                out["bar_atr_ratio"] = round(ratio, 2)
+                if ratio >= atr_mult:
+                    out["shock_active"] = True
+                    reasons.append(f"bar_{ratio:.1f}x_atr")
+
+                u_wick = (last_h - max(last_o, last_c)) / last_rng
+                l_wick = (min(last_o, last_c) - last_l) / last_rng
+                if ratio >= 2.0 and u_wick >= 0.35 and l_wick >= 0.35:
+                    out["shock_active"] = True
+                    reasons.append(f"dual_wick_whipsaw_{ratio:.1f}x")
+
+            # 3. Two-bar opposite-direction expansion whipsaw (classic RBI/Budget pattern)
+            if math.isfinite(prior_atr_2) and prior_atr_2 > 0 and last_rng > 0 and prev_rng > 0:
+                last_dir = 1 if last_c > last_o else (-1 if last_c < last_o else 0)
+                prev_dir = 1 if prev_c > prev_o else (-1 if prev_c < prev_o else 0)
+                if (
+                    last_dir != 0
+                    and prev_dir != 0
+                    and last_dir != prev_dir
+                    and (last_rng / prior_atr_2) >= whipsaw_mult
+                    and (prev_rng / prior_atr_2) >= whipsaw_mult
+                ):
+                    out["shock_active"] = True
+                    reasons.append("two_bar_whipsaw")
+
+            # 4. Overnight gap detector (soft +0.05 threshold bump before 09:50 IST)
+            if "timestamp" in df5.columns:
+                ts_all = pd.to_datetime(df5["timestamp"], errors="coerce", utc=True)
+                valid_ts = ts_all.notna()
+                if valid_ts.any():
+                    now_ist = _ist_now()
+                    ts_ist = ts_all[valid_ts].dt.tz_convert(IST)
+                    today_mask = ts_ist.dt.date == now_ist.date()
+                    prev_mask = ts_ist.dt.date < now_ist.date()
+                    if today_mask.any() and prev_mask.any():
+                        prev_close = float(c.loc[valid_ts].loc[prev_mask].iloc[-1])
+                        today_open = float(o.loc[valid_ts].loc[today_mask].iloc[0])
+                        if prev_close > 0 and math.isfinite(prev_close) and math.isfinite(today_open):
+                            gap_pct = abs(today_open - prev_close) / prev_close * 100.0
+                            out["opening_gap_pct"] = round(gap_pct, 2)
+                            if gap_pct >= gap_pct_thresh and (now_ist.hour * 60 + now_ist.minute) < (9 * 60 + 50):
+                                out["prob_bump"] = 0.05 if enabled else 0.0
+                                reasons.append(f"open_gap_{gap_pct:.1f}pct")
+
+    if reasons:
+        out["reason"] = "|".join(reasons)
+    return out
+
 def _persist_vwap_shadow_observation(
     symbol: str,
     candles: pd.DataFrame,
@@ -1271,7 +1495,7 @@ SCANS = {
     "swing_close": "09:25",
 
     # Prime Window 1: Opening Range Breakout & Morning Trend (+1 min candle-commit buffer)
-    "scan_936":   "09:36",   # 09:30–09:35 bar committed + 20 bars ready for session VWAP
+    "scan_0936":   "09:36",   # 09:30–09:35 bar committed + 20 bars ready for session VWAP
     "scan_1000":   "10:00",   # 10:00–10:05 bar committed
     "scan_1030":   "10:30",   # 10:40–10:45 bar committed
 
@@ -1359,7 +1583,7 @@ async def _async_tq_worker():
 
 
 def _is_valid_entry_window(now_hm: str) -> bool:
-    """Matches Opening Range Breakout (09:35+) and Afternoon session."""
+    """Matches Prime Window 1 (10:00-11:05) and Prime Window 2 (13:36-14:35)."""
     return ("09:35" <= now_hm <= "11:05") or ("13:36" <= now_hm <= "14:35")
 
 def _tq_runner():
@@ -1377,6 +1601,15 @@ def _ensure_tq_worker():
         if not _tq_worker_started:
             threading.Thread(target=_tq_runner, daemon=True, name="sig-tg-sender-async").start()
             _tq_worker_started = True
+
+def _entry_premium_allowed(entry_prem: float, index_key: str = "") -> tuple[bool, str]:
+    """Block high-premium contracts where fixed-point SL becomes noise/slippage."""
+    if os.getenv("MAX_PREMIUM_GATE_ENABLED", "true").strip().lower() not in {"1", "true", "yes", "on"}:
+        return True, "disabled"
+    max_prem = float(os.getenv("MAX_ENTRY_PREMIUM", "550.0"))
+    if max_prem > 0 and float(entry_prem) >= max_prem:
+        return False, f"entry_premium_{entry_prem:.1f}_gte_{max_prem:.0f}"
+    return True, "ok"
 
 def _is_personal_trade_update(text: str) -> bool:
     """Allow only approved entries and final exit events."""
@@ -3090,7 +3323,7 @@ class SignalDataFetcher:
 class TechnicalBrain:
 
     @staticmethod
-    def analyze(candles: pd.DataFrame, snap: dict) -> dict:
+    def analyze(candles: pd.DataFrame, snap: dict, session_open_vix: float = 0.0) -> dict:
         if not isinstance(snap, dict) or not math.isfinite(float(snap.get("vix") or 0.0)) or float(snap.get("vix") or 0.0) <= 0:
             return {"prob": 0.0, "direction": None, "signal_type": "HOLD",
                     "atr": 30.0, "breakdown": {"blocked": "missing_or_invalid_vix"},
@@ -3339,9 +3572,29 @@ class TechnicalBrain:
             prob = prob * 0.75
             vwap_gate_reason += "|vix_high_cut"
         
-        # ── Independent Regime Detector: ADX(14) + 10-bar Kaufman Efficiency Ratio ──
+        # ── Independent Regime Detector: 5m ADX(14) + 10-bar Kaufman Efficiency Ratio ──
+        regime_meta = compute_regime_metrics(candles)
+        if regime_meta["valid"]:
+            if regime_meta["gate_enabled"]:
+                prob = float(np.clip(prob * regime_meta["applied_mult"], -1.0, 1.0))
+                vwap_gate_reason += f"|regime_{regime_meta['independent_regime'].lower()}({regime_meta['applied_mult']:.2f})"
+            else:
+                vwap_gate_reason += f"|regime_shadow_{regime_meta['independent_regime'].lower()}"
+
+        shock_meta = detect_market_shock(candles, vix=vix, session_open_vix=session_open_vix)
+
         result["vwap_gate_reason"] = vwap_gate_reason
-        is_chop = bb_w < 0.015 and abs(prob) < CHOP_PROB_CEILING
+        result["regime_meta"] = regime_meta
+        result["shock_meta"] = shock_meta
+
+        if regime_meta["valid"] and regime_meta["gate_enabled"]:
+            is_chop = (
+                regime_meta["independent_regime"] == "CHOP"
+                and (regime_meta["bb_w_5m"] or 1.0) < 0.0045
+                and abs(prob) < 0.55
+            )
+        else:
+            is_chop = bb_w < 0.015 and abs(prob) < CHOP_PROB_CEILING
 
         if is_chop:          regime = "CHOP"
         elif prob > 0.20:    regime = "BULL"
@@ -3395,6 +3648,8 @@ class TechnicalBrain:
                 "vix"      : round(vix, 1),
                 "is_chop"  : is_chop,
                 "price_action": pa_meta,
+                "regime_meta": regime_meta,
+                "shock_meta" : shock_meta,
             "vwap_shadow": {
                 "valid": shadow_valid,
                 "reason": vwap_shadow.get("reason"),
@@ -3735,6 +3990,12 @@ def select_optional_itm_strike(
 
         if one_premium <= 0 or two_premium <= 0:
             result["reason"] = "invalid_comparison_premium"
+            return result
+
+        max_prem_enabled = os.getenv("MAX_PREMIUM_GATE_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}
+        max_prem = float(os.getenv("MAX_ENTRY_PREMIUM", "550.0"))
+        if max_prem_enabled and max_prem > 0 and two_premium >= max_prem:
+            result["reason"] = "two_step_exceeds_max_premium"
             return result
 
         one_greeks = fetcher.get_option_greeks(
@@ -5630,6 +5891,8 @@ class DailySignalEngine:
         self._last_regime = "CHOP"
         self._last_spot   = 0.0
         self._last_vix    = 15.0
+        self._session_open_vix = 0.0
+        self._shock_pause_until: dict = {}
 
         self._last_sniper: dict  = {}
         # In DailySignalEngine.__init__():
@@ -5669,6 +5932,7 @@ class DailySignalEngine:
                 self._last_sniper = st.get("last_sniper", {})
                 self._last_strong_breakout = {}
                 self._week_signal_count = st.get("week_signal_count", 0)
+                self._session_open_vix  = float(st.get("session_open_vix", 0.0) or 0.0)
             return
         try:
             with sqlite3.connect(DB_PATH) as conn:
@@ -5685,6 +5949,7 @@ class DailySignalEngine:
                         self._best_signal       = st.get("best_signal", None)
                         self._last_sniper       = st.get("last_sniper", {})
                         self._week_signal_count = st.get("week_signal_count", 0)
+                        self._session_open_vix  = float(st.get("session_open_vix", 0.0) or 0.0)
                         _log.info(f"💾 Restored state from DB. Posts today: {list(self._fired)}")
         except Exception as e:
             _log.warning(f"Could not load state from DB: {e}")
@@ -5703,6 +5968,7 @@ class DailySignalEngine:
                 "best_signal": self._best_signal,
                 "last_sniper": self._last_sniper,
                 "week_signal_count": self._week_signal_count,
+                "session_open_vix": self._session_open_vix,
             })
             return
         try:
@@ -5715,6 +5981,7 @@ class DailySignalEngine:
                 "best_signal": self._best_signal,
                 "last_sniper": self._last_sniper,
                 "week_signal_count": self._week_signal_count,
+                "session_open_vix": self._session_open_vix,
             }
             with sqlite3.connect(DB_PATH) as conn:
                 conn.execute(
@@ -5964,6 +6231,8 @@ class DailySignalEngine:
             self._last_strong_breakout  = {}
             self._strong_breakout_pending.clear()
             self._strong_breakout_fired.clear()
+            self._session_open_vix      = 0.0
+            self._shock_pause_until     = {}
             _log.info(f"🌅 New trading day: {today}")
             if _ist_now().weekday() == 0:
                 self._week_signal_count = 0
@@ -5973,6 +6242,51 @@ class DailySignalEngine:
         now = _ist_now()
         return (now.weekday() < 5 and
                 pd.Timestamp("09:15").time() <= now.time() <= pd.Timestamp("15:30").time())
+
+    def _get_session_open_vix(self, current_vix: float) -> float:
+        if current_vix and math.isfinite(float(current_vix)) and float(current_vix) > 0:
+            if self._session_open_vix <= 0:
+                self._session_open_vix = float(current_vix)
+                self._save_state()
+        return self._session_open_vix
+
+    def _evaluate_entry_guards(self, idx_key: str, analysis: dict, is_live: bool = False) -> tuple[bool, float, str]:
+        """Pure price-action & volatility entry guards shared across scheduled, live, and breakout paths."""
+        now_ts = time.time()
+        truthy = {"1", "true", "yes", "on"}
+        shock_meta = analysis.get("shock_meta", {}) if isinstance(analysis, dict) else {}
+        regime_meta = analysis.get("regime_meta", {}) if isinstance(analysis, dict) else {}
+        vix_val = float(analysis.get("breakdown", {}).get("vix") or 0.0)
+
+        # 1. Hard 5m Kaufman Efficiency Ratio (KER10) chop filter
+        if os.getenv("KER_HARD_GATE_ENABLED", "true").strip().lower() in truthy:
+            min_ker = float(os.getenv("MIN_KER10_THRESHOLD", "0.35"))
+            ker10 = regime_meta.get("ker10")
+            if regime_meta.get("valid") and ker10 is not None and float(ker10) < min_ker:
+                return False, 1.0, f"ker10_chop({float(ker10):.3f}<{min_ker:.2f})"
+
+        # 2. Hard India VIX floor (blocks dead-IV option-buying bleed)
+        if os.getenv("VIX_FLOOR_GATE_ENABLED", "true").strip().lower() in truthy:
+            min_vix = float(os.getenv("MIN_VIX_THRESHOLD", "14.0"))
+            if vix_val > 0 and vix_val < min_vix:
+                return False, 1.0, f"vix_too_low({vix_val:.1f}<{min_vix:.1f})"
+
+        # 3. Optional shock pause (disabled by default via SHOCK_PAUSE_ENABLED=false)
+        if shock_meta.get("enabled") and shock_meta.get("shock_active"):
+            pause_sec = int(os.getenv("SHOCK_PAUSE_SECONDS", "600"))
+            self._shock_pause_until[idx_key] = max(
+                self._shock_pause_until.get(idx_key, 0.0),
+                now_ts + pause_sec,
+            )
+
+        pause_until = self._shock_pause_until.get(idx_key, 0.0)
+        if shock_meta.get("enabled") and now_ts < pause_until:
+            rem = int(pause_until - now_ts)
+            return False, 1.0, f"shock_pause({rem}s_left|{shock_meta.get('reason', 'active')})"
+
+        base_thresh = _effective_prob_threshold(idx_key, is_live=is_live)
+        eff_thresh = round(min(0.92, base_thresh + float(shock_meta.get("prob_bump", 0.0))), 3)
+        return True, eff_thresh, "ok"
 
     def _sniper_cooldown_ok(self, index_key: str) -> bool:
         last = self._last_sniper.get(index_key, 0)
@@ -6061,14 +6375,25 @@ class DailySignalEngine:
                 return False
 
             # 4. Run existing technical analysis.
-            analysis = TechnicalBrain.analyze(candles, snap)
+            # 4. Run existing technical analysis.
+            open_vix = self._get_session_open_vix(float(snap.get("vix") or self._last_vix))
+            analysis = TechnicalBrain.analyze(candles, snap, session_open_vix=open_vix)
 
             analysis["index"] = idx_key
             analysis["spot"] = spot
 
             prob = abs(float(analysis.get("prob", 0)))
 
-            min_prob = _effective_prob_threshold(idx_key, is_live=False)
+            guard_ok, min_prob, guard_reason = self._evaluate_entry_guards(
+                idx_key, analysis, is_live=False
+            )
+            if not guard_ok:
+                _log.warning(
+                    "[STRONG BK %s] Blocked by shock guard: %s",
+                    idx_key,
+                    guard_reason,
+                )
+                return False
 
             if prob < min_prob:
                 _log.info(
@@ -6164,6 +6489,11 @@ class DailySignalEngine:
                 )
                 return False
 
+            prem_ok, prem_reason = _entry_premium_allowed(entry_prem, idx_key)
+            if not prem_ok:
+                _log.info("[STRONG BK %s] Blocked: %s", idx_key, prem_reason)
+                return False
+
             # 10. Final duplicate-position check before registration.
             if self.monitor.get_active_direction(idx_key) is not None:
                 _log.warning("[STRONG BK %s] Blocked: active position already exists", idx_key)
@@ -6252,6 +6582,15 @@ class DailySignalEngine:
                 "price_action_setup": analysis.get("pa_meta", {}).get("setup"),
                 "price_action_extended": analysis.get("pa_meta", {}).get("extended", False),
                 "price_action_tags": analysis.get("pa_meta", {}).get("tags", []),
+                "adx14": analysis.get("regime_meta", {}).get("adx14"),
+                "ker10": analysis.get("regime_meta", {}).get("ker10"),
+                "independent_regime": analysis.get("regime_meta", {}).get("independent_regime"),
+                "regime_mult": analysis.get("regime_meta", {}).get("applied_mult"),
+                "shock_active": analysis.get("shock_meta", {}).get("shock_active", False),
+                "shock_reason": analysis.get("shock_meta", {}).get("reason", "none"),
+                "bar_atr_ratio": analysis.get("shock_meta", {}).get("bar_atr_ratio"),
+                "vix_intraday_chg_pct": analysis.get("shock_meta", {}).get("vix_intraday_chg_pct"),
+                "opening_gap_pct": analysis.get("shock_meta", {}).get("opening_gap_pct"),
             })
 
             # 14. Notify only after successful registration.
@@ -6374,7 +6713,8 @@ class DailySignalEngine:
                     continue
                 scan_stats["checked"] += 1
 
-                analysis          = TechnicalBrain.analyze(candles, snap)
+                open_vix = self._get_session_open_vix(float(snap.get("vix") or vix))
+                analysis = TechnicalBrain.analyze(candles, snap, session_open_vix=open_vix)
                 analysis["index"] = idx_key
                 analysis["spot"]  = spot
 
@@ -6382,12 +6722,17 @@ class DailySignalEngine:
                 self._last_regime = analysis.get("regime", "CHOP")
 
                 # 🔥 1. TIME-WINDOW FILTER (Eliminate Lunchtime Chop)
-                # 🔥 1. TIME-WINDOW FILTER (Eliminate Lunchtime Chop)
                 now_hm = _ist_now().strftime("%H:%M")
                 is_valid_time = _is_valid_entry_window(now_hm)
 
-                # 🔥 2. DYNAMIC INDEX + TIME-OF-DAY PROBABILITY FLOOR
-                min_required_prob = _effective_prob_threshold(idx_key, is_live=False)
+                # 🔥 2. DYNAMIC INDEX + TIME-OF-DAY + SHOCK/GAP GUARD
+                guard_ok, min_required_prob, guard_reason = self._evaluate_entry_guards(
+                    idx_key, analysis, is_live=False
+                )
+                if not guard_ok and analysis["signal_type"] in ["SNIPER", "SCALP"]:
+                    _log.warning("[SCHEDULED %s] Entry blocked by shock guard: %s", idx_key, guard_reason)
+                    analysis["signal_type"] = "HOLD"
+
                 signal_prob = abs(analysis.get("prob", 0))
                 active_dir = self.monitor.get_active_direction(idx_key)
 
@@ -6623,6 +6968,11 @@ class DailySignalEngine:
                                     idx_key
                                 )
                                 continue
+
+                            prem_ok, prem_reason = _entry_premium_allowed(entry_prem, idx_key)
+                            if not prem_ok:
+                                _log.info("[%s] Jackpot blocked: %s", idx_key, prem_reason)
+                                continue
     
                             _to_vip(Fmt.vip_sniper(
                                 cfg, analysis, sniper, spot, vix,
@@ -6705,6 +7055,15 @@ class DailySignalEngine:
                             "price_action_setup": analysis.get("pa_meta", {}).get("setup"),
                             "price_action_extended": analysis.get("pa_meta", {}).get("extended", False),
                             "price_action_tags": analysis.get("pa_meta", {}).get("tags", []),
+                            "adx14": analysis.get("regime_meta", {}).get("adx14"),
+                            "ker10": analysis.get("regime_meta", {}).get("ker10"),
+                            "independent_regime": analysis.get("regime_meta", {}).get("independent_regime"),
+                            "regime_mult": analysis.get("regime_meta", {}).get("applied_mult"),
+                            "shock_active": analysis.get("shock_meta", {}).get("shock_active", False),
+                            "shock_reason": analysis.get("shock_meta", {}).get("reason", "none"),
+                            "bar_atr_ratio": analysis.get("shock_meta", {}).get("bar_atr_ratio"),
+                            "vix_intraday_chg_pct": analysis.get("shock_meta", {}).get("vix_intraday_chg_pct"),
+                            "opening_gap_pct": analysis.get("shock_meta", {}).get("opening_gap_pct"),
                         })
                         _log.info(f"📝 {sniper_type} logged: {sig_id}")
 
@@ -6996,11 +7355,17 @@ class DailySignalEngine:
                     continue
 
                 vix      = float(snap.get("vix") or self._last_vix)
-                analysis = TechnicalBrain.analyze(candles, snap)
+                open_vix = self._get_session_open_vix(vix)
+                analysis = TechnicalBrain.analyze(candles, snap, session_open_vix=open_vix)
                 prob     = analysis.get("prob", 0.0)
 
-                # 🔥 INDEX-SPECIFIC PROBABILITY FLOOR
-                min_required_prob = _effective_prob_threshold(idx_key, is_live=True)
+                # 🔥 SHOCK GUARD + INDEX-SPECIFIC PROBABILITY FLOOR
+                guard_ok, min_required_prob, guard_reason = self._evaluate_entry_guards(
+                    idx_key, analysis, is_live=True
+                )
+                if not guard_ok:
+                    _log.warning("[LIVE %s] Entry blocked by shock guard: %s", idx_key, guard_reason)
+                    continue
                 if abs(prob) < min_required_prob:
                     continue
 
@@ -7146,6 +7511,11 @@ class DailySignalEngine:
                         )
                         continue
 
+                    prem_ok, prem_reason = _entry_premium_allowed(entry_prem, idx_key)
+                    if not prem_ok:
+                        _log.info("[LIVE %s] Jackpot blocked: %s", idx_key, prem_reason)
+                        continue
+
                     _to_vip(Fmt.vip_sniper(
                         cfg, analysis, sniper, spot, vix,
                         entry_premium=entry_prem,
@@ -7160,6 +7530,11 @@ class DailySignalEngine:
                             "[LIVE %s] Sniper blocked: no fresh normal exact-contract premium.",
                             idx_key
                         )
+                        continue
+
+                    prem_ok, prem_reason = _entry_premium_allowed(entry_prem, idx_key)
+                    if not prem_ok:
+                        _log.info("[LIVE %s] Entry blocked: %s", idx_key, prem_reason)
                         continue
 
                     _to_vip(Fmt.vip_live_sniper(
@@ -7223,6 +7598,15 @@ class DailySignalEngine:
                     "price_action_setup": analysis.get("pa_meta", {}).get("setup"),
                     "price_action_extended": analysis.get("pa_meta", {}).get("extended", False),
                     "price_action_tags": analysis.get("pa_meta", {}).get("tags", []),
+                    "adx14": analysis.get("regime_meta", {}).get("adx14"),
+                    "ker10": analysis.get("regime_meta", {}).get("ker10"),
+                    "independent_regime": analysis.get("regime_meta", {}).get("independent_regime"),
+                    "regime_mult": analysis.get("regime_meta", {}).get("applied_mult"),
+                    "shock_active": analysis.get("shock_meta", {}).get("shock_active", False),
+                    "shock_reason": analysis.get("shock_meta", {}).get("reason", "none"),
+                    "bar_atr_ratio": analysis.get("shock_meta", {}).get("bar_atr_ratio"),
+                    "vix_intraday_chg_pct": analysis.get("shock_meta", {}).get("vix_intraday_chg_pct"),
+                    "opening_gap_pct": analysis.get("shock_meta", {}).get("opening_gap_pct"),
                 })
 
                 if (self._best_signal is None or abs(prob) > abs(self._best_signal.get("prob", 0))):
@@ -7415,9 +7799,9 @@ class DailySignalEngine:
                     self.monitor.force_close_swing()
                     self._fired.add("swing_close")
 
-                elif now >= SCANS["scan_936"] and "scan_936" not in self._fired:
+                elif now >= SCANS["scan_0936"] and "scan_0936" not in self._fired:
                     self.run_scan("09:36 Opening Range Breakout")
-                    self._fired.add("scan_936")
+                    self._fired.add("scan_0936")
 
                 elif now >= SCANS["scan_1000"] and "scan_1000" not in self._fired:
                     self.run_scan("10:00 Morning Trend Confirmation")
@@ -7449,7 +7833,7 @@ class DailySignalEngine:
                     self._do_eod()
                     self._fired.add("eod")
 
-                elif self._is_market_hours() and "scan_936" in self._fired:
+                elif self._is_market_hours() and "scan_0936" in self._fired:
                     # Between scheduled scans: continuous live monitoring
                     self._live_breakout_check()
                     self._live_sniper_check()
