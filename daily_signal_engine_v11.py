@@ -1271,7 +1271,7 @@ SCANS = {
     "swing_close": "09:25",
 
     # Prime Window 1: Opening Range Breakout & Morning Trend (+1 min candle-commit buffer)
-    "scan_0936":   "09:36",   # 09:30–09:35 bar committed + 20 bars ready for session VWAP
+    "scan_936":   "09:36",   # 09:30–09:35 bar committed + 20 bars ready for session VWAP
     "scan_1000":   "10:00",   # 10:00–10:05 bar committed
     "scan_1030":   "10:30",   # 10:40–10:45 bar committed
 
