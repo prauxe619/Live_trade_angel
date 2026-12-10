@@ -1,29 +1,32 @@
-"""Angel One SmartAPI adapter (live-capable).
+"""Kotak Neo / AngelOneBroker adapter (live-capable).
 
 Safety model
   * Entry (BUY) orders need ALL gates: TRADING_MODE=live, TRADING_ENABLED=true,
     LIVE_TRADING_ACK=I_UNDERSTAND_REAL_ORDERS, ALLOW_ORDER_SUBMISSION=true, kill switch off.
   * Risk-reducing orders (SELL / modify / cancel) need TRADING_MODE=live + the ACK only, so a
     position can still be protected or closed if you flip TRADING_ENABLED off mid-day.
-  * placeOrder is NEVER auto-retried. A network error raises OrderOutcomeUnknown so the caller
+  * place_order is NEVER auto-retried. A network error raises OrderOutcomeUnknown so the caller
     reconciles against the order book instead of risking a duplicate order.
 """
 from __future__ import annotations
-import os, json, time, logging, threading, urllib.request
-from pathlib import Path
-from datetime import datetime
-from zoneinfo import ZoneInfo
-import time
+
+import csv
+import io
+import json
+import logging
 import math
 import os
 import threading
 import time
-import requests
+import urllib.request
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
 
 log = logging.getLogger("black.broker")
-KOTAK_SCRIP_MASTER_URL = os.getenv("KOTAK_SCRIP_MASTER_URL", "")
 TICK = 0.05
 DERIVATIVE_SEGMENTS = {"nse_fo", "bse_fo"}
+TARGET_MASTER_FILES = ("nse_fo.csv", "bse_fo.csv")
 
 
 class BrokerSafetyError(RuntimeError):
@@ -38,10 +41,58 @@ def tick(price: float) -> float:
     return round(round(float(price) / TICK) * TICK, 2)
 
 
+def _normalize_header(name: str | None) -> str:
+    if not name:
+        return ""
+    return str(name).strip().rstrip(";").strip()
+
+
+def _normalize_row(row: dict) -> dict:
+    cleaned: dict = {}
+    for k, v in (row or {}).items():
+        nk = _normalize_header(k)
+        if not nk:
+            continue
+        cleaned[nk] = v.strip() if isinstance(v, str) else v
+    return cleaned
+
+
+def _parse_expiry_to_yyyymmdd(val: object) -> str | None:
+    if val is None:
+        return None
+    s = str(val).strip().upper()
+    if not s:
+        return None
+    # Epoch seconds (10+ digits)
+    if s.isdigit() and len(s) >= 9:
+        try:
+            dt = datetime.fromtimestamp(int(s), tz=ZoneInfo("Asia/Kolkata"))
+            return dt.strftime("%Y%m%d")
+        except (ValueError, OSError):
+            pass
+    for fmt in (
+        "%d%b%Y",
+        "%d%b%y",
+        "%d %b %Y",
+        "%d %b %y",
+        "%Y-%m-%d",
+        "%Y%m%d",
+        "%d-%b-%Y",
+        "%d-%b-%y",
+        "%d-%m-%Y",
+        "%d/%m/%Y",
+    ):
+        try:
+            return datetime.strptime(s, fmt).strftime("%Y%m%d")
+        except ValueError:
+            continue
+    return None
+
+
 def engine_expiry_to_master(expiry: str) -> str:
-    """Normalize expiry for Kotak Neo contract matching (e.g. '27 MAY 25' -> '27MAY2025')."""
+    """Normalize expiry to DDMMMYYYY (e.g. '27 MAY 25' -> '27MAY2025', '2026-12-10' -> '10DEC2026')."""
     s = str(expiry).strip().upper()
-    for fmt in ("%d %b %y", "%d %b %Y", "%Y-%m-%d", "%d%b%Y", "%d-%b-%Y", "%d%b%y", "%d-%m-%Y"):
+    for fmt in ("%d %b %y", "%d %b %Y", "%Y-%m-%d", "%d%b%Y", "%d-%b-%Y", "%d%b%y", "%d-%m-%Y", "%d/%m/%Y"):
         try:
             return datetime.strptime(s, fmt).strftime("%d%b%Y").upper()
         except ValueError:
@@ -231,84 +282,149 @@ class AngelOneBroker:
                 res = invoke()
             return res
 
-
     # ── instrument master ────────────────────────────────────────────────
-    @staticmethod
-    def download_master(path: str, max_age_h: float = 20.0) -> str:
+    def download_master(self, path: str, max_age_h: float = 20.0) -> str:
+        """Download Kotak Neo F&O scrip master CSVs (nse_fo.csv, bse_fo.csv) via scrip_master()."""
         p = Path(path)
         if p.is_file() and (time.time() - p.stat().st_mtime) < max_age_h * 3600:
             return str(p)
-        if not KOTAK_SCRIP_MASTER_URL:
-            raise BrokerSafetyError(f"Instrument master missing at {p} and KOTAK_SCRIP_MASTER_URL not set")
+
+        if self.neo is None and self._auth_provider is None:
+            self.login()
+
+        master_info = self._call("scrip_master")
+        urls: list[str] = []
+        if isinstance(master_info, dict):
+            raw_paths = master_info.get("filesPaths") or []
+            if isinstance(raw_paths, list):
+                for u in raw_paths:
+                    u_str = str(u or "").strip()
+                    if any(u_str.lower().endswith(f"/{fn}") or u_str.lower().endswith(fn) for fn in TARGET_MASTER_FILES):
+                        urls.append(u_str)
+
+        if not urls:
+            fallback_url = os.getenv("KOTAK_SCRIP_MASTER_URL", "").strip()
+            if fallback_url:
+                urls.append(fallback_url)
+
+        if not urls:
+            raise BrokerSafetyError(
+                f"Instrument master missing at {p} and scrip_master() returned no nse_fo/bse_fo URLs"
+            )
+
         p.parent.mkdir(parents=True, exist_ok=True)
+        merged_headers: list[str] = []
+        merged_rows: list[dict[str, str]] = []
+
+        for url in urls:
+            with urllib.request.urlopen(url, timeout=60) as resp:
+                content = resp.read().decode("utf-8", errors="replace")
+            reader = csv.DictReader(io.StringIO(content))
+            if not reader.fieldnames:
+                continue
+            clean_fields = [_normalize_header(h) for h in reader.fieldnames if _normalize_header(h)]
+            for h in clean_fields:
+                if h not in merged_headers:
+                    merged_headers.append(h)
+            for raw_r in reader:
+                norm_r = _normalize_row(raw_r)
+                seg = str(norm_r.get("pExchSeg") or norm_r.get("exchange_segment") or "").strip().lower()
+                if seg in DERIVATIVE_SEGMENTS:
+                    merged_rows.append({h: str(norm_r.get(h, "") or "") for h in merged_headers})
+
+        if not merged_headers or not merged_rows:
+            raise BrokerSafetyError(f"Downloaded Kotak scrip master had no derivative rows from {urls}")
+
         tmp = p.with_suffix(".tmp")
-        with urllib.request.urlopen(KOTAK_SCRIP_MASTER_URL, timeout=60) as r:
-            tmp.write_bytes(r.read())
+        with tmp.open("w", encoding="utf-8", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=merged_headers, extrasaction="ignore")
+            writer.writeheader()
+            writer.writerows(merged_rows)
         tmp.replace(p)
         return str(p)
 
     @staticmethod
     def find_contract(master_path: str, underlying: str, expiry: str, strike: float, option_type: str) -> dict:
-        """Resolve one option contract from Kotak Neo scrip master (JSON or CSV)."""
+        """Resolve one option contract from Kotak Neo scrip master (CSV or JSON)."""
         p = Path(master_path)
         if not p.is_file():
             raise BrokerSafetyError(f"Instrument master not found: {p}")
-        opt = option_type.upper()
+        opt = option_type.strip().upper()
         if opt not in ("CE", "PE"):
             raise BrokerSafetyError("option_type must be CE or PE")
-        want_exp = engine_expiry_to_master(expiry)
+
+        want_exp_str = engine_expiry_to_master(expiry)
+        want_exp_ymd = _parse_expiry_to_yyyymmdd(expiry)
 
         if p.suffix.lower() == ".csv":
-            import csv
             with p.open("r", encoding="utf-8", newline="") as f:
-                rows = list(csv.DictReader(f))
+                rows = [_normalize_row(r) for r in csv.DictReader(f)]
         else:
             raw = json.loads(p.read_text(encoding="utf-8"))
-            rows = raw if isinstance(raw, list) else raw.get("data", [])
+            raw_list = raw if isinstance(raw, list) else raw.get("data", [])
+            rows = [_normalize_row(r) for r in raw_list if isinstance(r, dict)]
 
         matches = []
         for r in rows:
-            seg = str(r.get("exchange_segment") or r.get("exch_seg") or r.get("pExchSeg") or "").strip().lower()
+            seg = str(r.get("pExchSeg") or r.get("exchange_segment") or r.get("exch_seg") or "").strip().lower()
             if seg not in DERIVATIVE_SEGMENTS:
                 continue
-            name = str(r.get("name") or r.get("symbol") or r.get("pSymbolName") or "").strip().upper()
-            if name != underlying.upper():
+
+            name = str(r.get("pSymbolName") or r.get("name") or r.get("symbol") or "").strip().upper()
+            if name != underlying.strip().upper():
                 continue
-            exp_raw = str(r.get("expiry") or r.get("lExpiryDate") or "").replace("-", "").strip().upper()
-            if exp_raw != want_exp:
+
+            exp_raw = str(r.get("expiry") or r.get("pExpiryDate") or r.get("lExpiryDate") or "").strip().upper()
+            exp_ymd = _parse_expiry_to_yyyymmdd(exp_raw)
+            exp_master = _parse_expiry_to_yyyymmdd(want_exp_str)
+            exp_ok = bool(exp_ymd and exp_master and exp_ymd == exp_master) or (
+                exp_raw.replace("-", "") == want_exp_str
+            )
+            if not exp_ok:
                 continue
-            strike_raw = r.get("strike") or r.get("dStrikePrice") or 0
+
+            strike_raw = r.get("dStrikePrice")
+            if strike_raw in (None, ""):
+                strike_raw = r.get("strike", 0)
+            precision_raw = r.get("lPrecision")
             try:
                 rs = float(strike_raw)
-                if rs > 100000:
-                    rs /= 100.0
+                prec = int(float(precision_raw)) if precision_raw not in (None, "") else 0
+                if prec > 0:
+                    rs = rs / (10 ** prec)
+                elif rs > 100000:
+                    rs = rs / 100.0
             except (TypeError, ValueError):
                 continue
+
             if abs(rs - float(strike)) > 0.001:
                 continue
-            opt_raw = str(r.get("option_type") or r.get("pOptionType") or r.get("trading_symbol") or "").strip().upper()
+
+            opt_raw = str(r.get("pOptionType") or r.get("option_type") or r.get("pTrdSymbol") or "").strip().upper()
             if not (opt_raw == opt or opt_raw.endswith(opt)):
                 continue
+
             matches.append((r, seg))
 
         if len(matches) != 1:
             raise BrokerSafetyError(
-                f"Expected exactly one contract for {underlying} {want_exp} {strike}{opt}, found {len(matches)}"
+                f"Expected exactly one contract for {underlying} {want_exp_str} {strike}{opt}, found {len(matches)}"
             )
         r, seg = matches[0]
-        token = str(r.get("instrument_token") or r.get("token") or r.get("pSymbol") or "").strip()
-        symbol = str(r.get("trading_symbol") or r.get("tradingsymbol") or r.get("pTrdSymbol") or "").strip()
+        token = str(r.get("pSymbol") or r.get("instrument_token") or r.get("token") or "").strip()
+        symbol = str(r.get("pTrdSymbol") or r.get("trading_symbol") or r.get("tradingsymbol") or "").strip()
         if not token or not symbol:
             raise BrokerSafetyError("Contract missing token or trading_symbol")
+        lot_raw = r.get("lLotSize") or r.get("iLotSize") or r.get("lotsize") or 0
         return {
-            "underlying": underlying.upper(),
-            "expiry": want_exp,
+            "underlying": underlying.strip().upper(),
+            "expiry": want_exp_str,
             "strike": float(strike),
             "option_type": opt,
             "symboltoken": token,
             "tradingsymbol": symbol,
             "exchange": seg,
-            "lotsize": int(float(r.get("lotsize") or r.get("lLotSize") or 0)),
+            "lotsize": int(float(lot_raw)),
             "tick_size": TICK,
         }
 
@@ -439,7 +555,10 @@ class AngelOneBroker:
             try:
                 res = self._call("modify_order", **params, retry_on_token_error=False)
                 if isinstance(res, dict):
-                    return str(res.get("stat") or "").upper() != "NOT_OK" and bool(res.get("nOrdNo") or res.get("order_id") or res.get("stat") == "Ok")
+                    return (
+                        str(res.get("stat") or "").upper() != "NOT_OK"
+                        and bool(res.get("nOrdNo") or res.get("order_id") or res.get("stat") == "Ok")
+                    )
                 return bool(res)
             except Exception as exc:
                 log.error("modify_order failed for order %s: %s", order_id, exc)
@@ -464,16 +583,13 @@ class AngelOneBroker:
             finally:
                 self.invalidate_order_book_cache()
 
-    
-
     # ── reads ────────────────────────────────────────────────────────────
     def invalidate_order_book_cache(self):
         """Invalidate the cached broker order book."""
         with self._order_book_lock:
             self._order_book_cache = None
             self._order_book_cache_at = 0.0
-    
-    
+
     def order_book(self, *, force_refresh=False):
         with self._order_book_lock:
             now = time.monotonic()
@@ -516,8 +632,10 @@ class AngelOneBroker:
                 self._order_book_failures += 1
                 delay = min(30 * (2 ** (self._order_book_failures - 1)), 300)
                 self._order_book_backoff_until = time.time() + delay
-                log.error("Order book unavailable. Failure=%s Backoff=%ss Error=%s",
-                          self._order_book_failures, delay, exc)
+                log.error(
+                    "Order book unavailable. Failure=%s Backoff=%ss Error=%s",
+                    self._order_book_failures, delay, exc,
+                )
                 if isinstance(exc, BrokerSafetyError):
                     raise
                 raise BrokerSafetyError(f"Order book request failed: {type(exc).__name__}: {exc}") from exc
@@ -546,7 +664,12 @@ class AngelOneBroker:
         raw_side = str(row.get("trantype") or row.get("transaction_type") or row.get("transactiontype") or "").upper()
         side = {"B": "BUY", "S": "SELL"}.get(raw_side, raw_side)
         raw_type = str(row.get("prcTp") or row.get("order_type") or row.get("ordertype") or "").upper()
-        type_norm = {"L": "STOPLOSS_LIMIT", "SL": "STOPLOSS_LIMIT", "SL-M": "STOPLOSS_MARKET", "MKT": "MARKET"}.get(raw_type, raw_type)
+        type_norm = {
+            "L": "LIMIT",
+            "SL": "STOPLOSS_LIMIT",
+            "SL-M": "STOPLOSS_MARKET",
+            "MKT": "MARKET",
+        }.get(raw_type, raw_type)
         trig = _num(row.get("trgPrc") or row.get("trigger_price") or row.get("triggerprice"), float, 0.0)
         variety = "STOPLOSS" if (raw_type in {"SL", "SL-M"} or trig > 0) else str(row.get("variety") or "NORMAL").upper()
         return {
@@ -657,4 +780,3 @@ class AngelOneBroker:
             if math.isfinite(cash) and cash >= 0:
                 return cash
         raise BrokerSafetyError("Could not read available funds from Kotak Neo")
-
