@@ -36,6 +36,51 @@ class BrokerSafetyError(RuntimeError):
 class OrderOutcomeUnknown(BrokerSafetyError):
     """Request may or may not have reached the exchange. Reconcile before doing anything else."""
 
+import re
+
+_MONTH_CODE_MAP = {
+    "1": 1, "2": 2, "3": 3, "4": 4, "5": 5, "6": 6,
+    "7": 7, "8": 8, "9": 9, "O": 10, "N": 11, "D": 12,
+}
+
+
+def _extract_row_expiry_yyyymmdd(row: dict, underlying: str) -> str | None:
+    # 1. Try explicit expiry fields if they parse to a modern date
+    for k in ("expiry", "pExpiryDate", "lExpiryDate"):
+        ymd = _parse_expiry_to_yyyymmdd(row.get(k))
+        if ymd and ymd >= "20200101":
+            return ymd
+
+    # 2. Parse DDMMMYY from pScripRefKey (e.g. NIFTY22DEC2621250.00PE)
+    ref_key = str(row.get("pScripRefKey") or "").strip().upper()
+    sym = str(underlying or "").strip().upper()
+    if ref_key:
+        m = re.search(rf"^{re.escape(sym)}(\d{{2}})([A-Z]{{3}})(\d{{2}})", ref_key)
+        if not m:
+            m = re.search(r"(\d{2})([A-Z]{3})(\d{2})", ref_key)
+        if m:
+            try:
+                dt = datetime.strptime(f"{m.group(1)}{m.group(2)}{m.group(3)}", "%d%b%y")
+                return dt.strftime("%Y%m%d")
+            except ValueError:
+                pass
+
+    # 3. Parse YY + M + DD from pTrdSymbol (e.g. NIFTY26D2221250PE)
+    trd_sym = str(row.get("pTrdSymbol") or row.get("trading_symbol") or "").strip().upper()
+    if trd_sym:
+        m = re.search(rf"^{re.escape(sym)}(\d{{2}})([1-9OND])(\d{{2}})", trd_sym)
+        if m:
+            yy = 2000 + int(m.group(1))
+            mm = _MONTH_CODE_MAP.get(m.group(2))
+            dd = int(m.group(3))
+            if mm:
+                try:
+                    return datetime(yy, mm, dd).strftime("%Y%m%d")
+                except ValueError:
+                    pass
+
+    return None
+
 
 def tick(price: float) -> float:
     return round(round(float(price) / TICK) * TICK, 2)
@@ -375,8 +420,11 @@ class AngelOneBroker:
                 continue
 
             exp_raw = str(r.get("expiry") or r.get("pExpiryDate") or r.get("lExpiryDate") or "").strip().upper()
-            exp_ymd = _parse_expiry_to_yyyymmdd(exp_raw)
+            exp_ymd = _extract_row_expiry_yyyymmdd(r, underlying)
             exp_master = _parse_expiry_to_yyyymmdd(want_exp_str)
+            if not (exp_ymd and exp_master and exp_ymd == exp_master):
+                continue
+
             exp_ok = bool(exp_ymd and exp_master and exp_ymd == exp_master) or (
                 exp_raw.replace("-", "") == want_exp_str
             )
