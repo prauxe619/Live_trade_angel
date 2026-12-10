@@ -52,7 +52,7 @@ class LiveConfig:
         self.exit_order_type = os.getenv("EXIT_ORDER_TYPE", "MARKET").upper()
         self.flatten_hhmm = os.getenv("HARD_FLATTEN_HHMM", "15:26")
         self.supervise_every_s = _f("SUPERVISE_EVERY_S", 15)
-        self.product = "MIS"
+        self.product = os.getenv("LIVE_PRODUCT_TYPE", "NRML").strip().upper() or "NRML"
 
         
         self.quote_max_age_s = {
