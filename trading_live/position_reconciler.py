@@ -59,7 +59,7 @@ def normalise_contract_identity(contract: dict) -> tuple[str, str, str]:
     if not isinstance(contract, dict):
         raise ValueError("Contract must be a dictionary")
 
-    exchange = str(contract.get("exchange") or "").strip().upper()
+    exchange = str(contract.get("exchange") or "").strip().lower()
     token = str(contract.get("symboltoken") or "").strip()
     symbol = str(
         contract.get("tradingsymbol")
@@ -67,7 +67,7 @@ def normalise_contract_identity(contract: dict) -> tuple[str, str, str]:
         or ""
     ).strip().upper()
 
-    if exchange not in {"NFO", "BFO"}:
+    if exchange not in {"nse_fo", "bse_fo"}:
         raise ValueError("Unsupported derivative exchange")
 
     if not token or not symbol:

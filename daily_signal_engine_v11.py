@@ -1313,12 +1313,14 @@ def _display_trade_lots(index_key: str) -> int:
 
     return TRADE_LOTS
 # ── Optional Angel One SDK ────────────────────────────────────────────────────
+# ── Optional Kotak Neo SDK ────────────────────────────────────────────────────
 try:
-    from SmartApi import SmartConnect
+    from neo_api_client import NeoAPI
     import pyotp
-    _ANGEL_OK = True
+    _KOTAK_OK = True
 except ImportError:
-    _ANGEL_OK = False
+    _KOTAK_OK = False
+
 
 # 🔥 FIX: This saves all logs to a permanent file AND prints to your screen
 logging.basicConfig(
@@ -1366,10 +1368,13 @@ PAYMENT_LINKS = {
 }
 
 # ── Angel One Credentials ─────────────────────────────────────────────────────
-SIGNAL_API_KEY   = os.getenv("ANGEL_API_KEY", "")
-SIGNAL_CLIENT_ID = os.getenv("ANGEL_CLIENT_ID", "")
-SIGNAL_PASSWORD  = os.getenv("ANGEL_PASSWORD", "")
-SIGNAL_TOTP      = os.getenv("ANGEL_TOTP", "")
+# ── Kotak Neo Credentials ─────────────────────────────────────────────────────
+KOTAK_CONSUMER_KEY = os.getenv("KOTAK_CONSUMER_KEY", "")
+KOTAK_MOBILE_NO    = os.getenv("KOTAK_MOBILE_NUMBER", "")
+KOTAK_UCC          = os.getenv("KOTAK_UCC", "")
+KOTAK_MPIN         = os.getenv("KOTAK_MPIN", "")
+KOTAK_TOTP_SECRET  = os.getenv("KOTAK_TOTP_SECRET", "")
+
 
 SNAPSHOTS = {
     "NIFTY"    : Path("data/live/live_snapshot.json"),
@@ -1379,12 +1384,17 @@ SNAPSHOTS = {
 }
 
 # 🔥 MULTI-INDEX HIGH-WIN-RATE CONFIGURATION
+# 🔥 MULTI-INDEX HIGH-WIN-RATE CONFIGURATION (Kotak Neo segments: nse_cm / bse_cm)
 INDICES = {
-    "NIFTY"    : {"token": "26000",  "exchange": "NSE", "label": "Nifty 50",   "emoji": "🔵", "strike_gap": 50,  "lot": 65, "min_prob": 0.75},
-    "BANKNIFTY": {"token": "26009",  "exchange": "NSE", "label": "Bank Nifty", "emoji": "🟠", "strike_gap": 100, "lot": 30, "min_prob": 0.75},
-    "FINNIFTY" : {"token": "26037",  "exchange": "NSE", "label": "Fin Nifty",  "emoji": "💜", "strike_gap": 50,  "lot": 60, "min_prob": 0.75},
-    "SENSEX"   : {"token": "999901", "exchange": "BSE", "label": "Sensex",     "emoji": "🔴", "strike_gap": 100, "lot": 20, "min_prob": 0.75},
+    "NIFTY"    : {"token": "<KOTAK_NIFTY_TOKEN>",     "exchange": "nse_cm", "label": "Nifty 50",   "emoji": "🔵", "strike_gap": 50,  "lot": 65, "min_prob": 0.75},
+    "BANKNIFTY": {"token": "<KOTAK_BANKNIFTY_TOKEN>", "exchange": "nse_cm", "label": "Bank Nifty", "emoji": "🟠", "strike_gap": 100, "lot": 30, "min_prob": 0.75},
+    "FINNIFTY" : {"token": "<KOTAK_FINNIFTY_TOKEN>",  "exchange": "nse_cm", "label": "Fin Nifty",  "emoji": "💜", "strike_gap": 50,  "lot": 60, "min_prob": 0.75},
+    "SENSEX"   : {"token": "<KOTAK_SENSEX_TOKEN>",    "exchange": "bse_cm", "label": "Sensex",     "emoji": "🔴", "strike_gap": 100, "lot": 20, "min_prob": 0.75},
 }
+...
+VIX_TOKEN = "<KOTAK_VIX_TOKEN>"
+VIX_EXCHANGE = "nse_cm"
+
 
 MOONBAG_PREMIUM_SL_STEP = {
     "BANKNIFTY": 60.0,
@@ -1392,7 +1402,6 @@ MOONBAG_PREMIUM_SL_STEP = {
     "NIFTY": 25.0,
     "FINNIFTY": 25.0,
 }
-VIX_TOKEN = "26017"
 
 # ── Per-index option premium SL/TP floors (in ₹ premium points) ───────────────
 INDEX_OPTION_FLOORS = {
@@ -2307,48 +2316,57 @@ def _free_post_friday_recap(week_signals: int, vix: float,
 class SignalDataFetcher:
 
     def __init__(self):
-        self.smart      = None
+        self.neo        = None
         self._auth_time = 0.0
         self._auth_ttl  = 3600 * 6
-        if _ANGEL_OK and SIGNAL_API_KEY:
+        if _KOTAK_OK and KOTAK_CONSUMER_KEY:
             self._auth()
 
     def _auth(self) -> bool:
         try:
-            self.smart = SmartConnect(api_key=SIGNAL_API_KEY)
-            totp       = pyotp.TOTP(SIGNAL_TOTP).now()
-            resp       = self.smart.generateSession(SIGNAL_CLIENT_ID, SIGNAL_PASSWORD, totp)
-            if resp.get("status"):
-                self._auth_time = time.time()
-                _log.info("✅ Signal Angel One auth OK")
-                return True
-            _log.error(f"Signal Angel auth failed: {resp}")
+            client = NeoAPI(consumer_key=KOTAK_CONSUMER_KEY, environment="prod")
+            if not KOTAK_TOTP_SECRET:
+                _log.error("Kotak Neo auth failed: KOTAK_TOTP_SECRET missing")
+                return False
+            totp_code = pyotp.TOTP(KOTAK_TOTP_SECRET).now()
+            client.totp_login(mobile_number=KOTAK_MOBILE_NO, ucc=KOTAK_UCC, totp=totp_code)
+            client.totp_validate(mpin=KOTAK_MPIN)
+            self.neo = client
+            self._auth_time = time.time()
+            _log.info("✅ Signal Kotak Neo auth OK")
+            return True
         except Exception as e:
-            _log.error(f"Signal Angel auth error: {e}")
-        self.smart = None
+            _log.error(f"Signal Kotak Neo auth error: {e}")
+        self.neo = None
         return False
 
     def _ensure_auth(self, force=False) -> bool:
         if (
             force
-            or self.smart is None
+            or self.neo is None
             or (time.time() - self._auth_time) > self._auth_ttl
         ):
             return self._auth()
-
         return True
 
+
     def _fetch_ltp_api(self, exchange: str, symbol: str, token: str) -> float:
-        """API Fallback for fetching option LTP if JSON is stale/missing"""
+        """API fallback for fetching option LTP via Kotak Neo quotes."""
         self._ensure_auth()
-        if self.smart and symbol and token:
+        if self.neo and token:
             try:
-                resp = self.smart.ltpData(exchange, symbol, token)
-                if resp and resp.get("status"):
-                    return float(resp["data"]["ltp"])
+                resp = self.neo.quotes(
+                    instrument_tokens=[{"instrument_token": str(token), "exchange_segment": exchange}],
+                    quote_type="ltp",
+                )
+                row = resp[0] if isinstance(resp, list) and resp else (resp.get("data", [{}])[0] if isinstance(resp, dict) else {})
+                ltp = float(row.get("ltp") or row.get("last_traded_price") or 0.0)
+                if math.isfinite(ltp) and ltp > 0:
+                    return ltp
             except Exception as e:
-                _log.debug(f"API LTP fallback failed for {symbol}: {e}")
+                _log.debug(f"Kotak LTP fallback failed for {symbol or token}: {e}")
         return 0.0
+
 
     def read_snapshot(self, index_key: str) -> dict:
         path = SNAPSHOTS.get(index_key)
@@ -2765,9 +2783,9 @@ class SignalDataFetcher:
             return pd.DataFrame()
 
 
-    def fetch_candles_api(self, token: str, exchange: str = "NSE", bars: int = 120) -> pd.DataFrame:
+    def fetch_candles_api(self, token: str, exchange: str = "nse_cm", bars: int = 120) -> pd.DataFrame:
         self._ensure_auth()
-        if self.smart:
+        if self.neo:
             for attempt in range(3):
                 try:
                     to_dt   = _ist_now()
@@ -2801,8 +2819,8 @@ class SignalDataFetcher:
                         }).dropna(subset=["open", "high", "low", "close"]).reset_index()
                         df = df.sort_values("timestamp").drop_duplicates(subset=["timestamp"], keep="last")
                         if len(df) < 6:
-                            _log.warning(f"Angel candle API returned only {len(df)} valid bars for {token}")
-                            return pd.DataFrame()
+                            _log.debug("Kotak candle API fallback not wired for token=%s exchange=%s; relying on Postgres/snapshot", token, exchange)
+                        return pd.DataFrame()
                         return df.tail(bars).reset_index(drop=True)
                     elif resp and resp.get("errorcode") == "AB1021":
                         _log.warning(f"Rate limit hit for {token}. Retrying in 3s... ({attempt+1}/3)")
@@ -2851,10 +2869,8 @@ class SignalDataFetcher:
             "ALLOW_ANGEL_VIX_API_FALLBACK", "false"
         ).strip().lower() in {"1", "true", "yes", "on"}
         if allow_api_fallback:
-            df = self.fetch_candles_api(VIX_TOKEN, bars=5)
-            if not df.empty:
-                value = float(df["close"].iloc[-1])
-                return value if math.isfinite(value) and value > 0 else 0.0
+            ltp = self._fetch_ltp_api(VIX_EXCHANGE, "INDIA VIX", VIX_TOKEN)
+            return ltp if math.isfinite(ltp) and ltp > 0 else 0.0
         return 0.0
 
     
@@ -7873,7 +7889,8 @@ def main():
     print(f"  SIGNAL_BOT_TOKEN : {'✅ SET' if SIGNAL_BOT_TOKEN else '❌ MISSING'}")
     print(f"  Telegram destinations    : {len(TELEGRAM_CHAT_IDS)}/1 configured")
     print("  Telegram mode            : trade alerts to configured channel only")
-    print(f"  Signal Angel API : {'✅ SET' if SIGNAL_API_KEY   else '⚠️  using ANGEL_API_KEY fallback'}")
+    print(f"  Kotak Neo API    : {'✅ SET' if (KOTAK_CONSUMER_KEY and KOTAK_UCC and KOTAK_MPIN) else '❌ MISSING'}")
+
     print()
     print(f"  Snapshots:")
     for k, p in SNAPSHOTS.items():

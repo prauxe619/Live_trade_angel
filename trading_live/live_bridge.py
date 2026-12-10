@@ -52,7 +52,8 @@ class LiveConfig:
         self.exit_order_type = os.getenv("EXIT_ORDER_TYPE", "MARKET").upper()
         self.flatten_hhmm = os.getenv("HARD_FLATTEN_HHMM", "15:26")
         self.supervise_every_s = _f("SUPERVISE_EVERY_S", 15)
-        self.product = "INTRADAY"
+        self.product = "MIS"
+
         
         self.quote_max_age_s = {
             "NIFTY": _f("NIFTY_MAX_QUOTE_AGE_S", 120.0),
@@ -111,8 +112,9 @@ class LiveBridge:
 
     # ── helpers ──────────────────────────────────────────────────────────
     def _default_resolver(self, index, expiry, strike, direction):
-        path = AngelOneBroker.download_master(self.cfg.master_path)
-        return AngelOneBroker.find_contract(path, index, expiry, strike, direction)
+        path = self.broker.download_master(self.cfg.master_path)
+        return self.broker.find_contract(path, index, expiry, strike, direction)
+
 
     def _telegram(self, text: str):
         """Send every live-bridge alert to the two canonical Telegram destinations."""
@@ -339,7 +341,7 @@ class LiveBridge:
             net_by_contract = {}
             for row in position_rows:
                 exchange = str(row.get("exchange") or "").upper()
-                if exchange not in {"NFO", "BFO"}:
+                if str(exchange).lower() not in {"nse_fo", "bse_fo"}:
                     continue
                 raw_qty = row.get("netqty")
                 try:
@@ -441,9 +443,10 @@ class LiveBridge:
 
         try:
             # Reuse the existing Angel One instrument master.
-            master_path = AngelOneBroker.download_master(
+            master_path = self.broker.download_master(
                 self.cfg.master_path
             )
+
 
             with open(master_path, "r", encoding="utf-8") as f:
                 master_data = json.load(f)
@@ -702,8 +705,8 @@ class LiveBridge:
 
             if self.cfg.shadow:
                 pos["status"] = "SHADOW"
-                pos["shadow_payload"] = AngelOneBroker.order_payload(
-                    contract, "BUY", qty, pos["product"], "LIMIT", tick(ltp * (1 + self.cfg.entry_buffer_pct / 100)), tag=pos["tag"])
+                pos["shadow_payload"] = self.broker.order_payload(
+                     contract, "BUY", qty, pos["product"], "LIMIT", tick(ltp * (1 + self.cfg.entry_buffer_pct / 100)), tag=pos["tag"])
                 self._save(pos)
                 self._info(f"SHADOW entry {contract['tradingsymbol']} qty {qty} @~{ltp} SL {sig['sl_price']} (no order sent)")
                 return pos
@@ -712,7 +715,7 @@ class LiveBridge:
 
     def _do_entry(self, pos, contract, qty, ltp, sl_price):
         limit = tick(ltp * (1 + self.cfg.entry_buffer_pct / 100))
-        payload = AngelOneBroker.order_payload(contract, "BUY", qty, pos["product"], "LIMIT", limit, tag=pos["tag"])
+        payload = self.broker.order_payload(contract, "BUY", qty, pos["product"], "LIMIT", limit, tag=pos["tag"])
         pos.update(status="SUBMITTING", entry_limit=limit, sl_planned=sl_price)
         intent_id = None
         try:
@@ -876,8 +879,8 @@ class LiveBridge:
         contract = pos["contract"]
         trigger = max(tick(float(sl_price)), 0.05)
         limit = max(tick(trigger * (1 - getattr(self.cfg, "sl_limit_buffer_pct", 3.0) / 100)), 0.05)
-        payload = AngelOneBroker.order_payload(contract, "SELL", pos["qty"], pos["product"], "STOPLOSS_LIMIT",
-                                               limit, trigger, variety="STOPLOSS", tag=pos["tag"])
+        payload = self.broker.order_payload(contract, "SELL", pos["qty"], pos["product"], "STOPLOSS_LIMIT",
+                                       limit, trigger, variety="STOPLOSS", tag=pos["tag"])
         intent_id = None
         try:
             from . import order_manager as om
@@ -1085,7 +1088,7 @@ class LiveBridge:
             limit_price = float(o.get("price") or 0)
             order_type = str(o.get("order_type") or "").upper()
             if (remaining != net_qty or trigger <= 0
-                    or order_type not in {"STOPLOSS_LIMIT", "STOPLOSS_MARKET", "STOP_LOSS_LIMIT", "STOP_LOSS_MARKET"}
+                    or order_type not in {"STOPLOSS_LIMIT", "STOPLOSS_MARKET", "STOP_LOSS_LIMIT", "STOP_LOSS_MARKET", "SL", "SL-M"}
                     or (order_type in {"STOPLOSS_LIMIT", "STOP_LOSS_LIMIT"} and limit_price <= 0)):
                 pos.update(status="STOP_UNKNOWN", sl_order_id=o.get("order_id"),
                            sl_variety="STOPLOSS",
@@ -1331,7 +1334,7 @@ class LiveBridge:
         types = [self.cfg.exit_order_type] + (["LIMIT"] if self.cfg.exit_order_type == "MARKET" else [])
         for otype in types:
             price = tick(max((ltp or pos.get("entry_avg", 1)) * 0.97, 0.05)) if otype == "LIMIT" else 0.0
-            payload = AngelOneBroker.order_payload(contract, "SELL", qty, pos["product"], otype, price, tag=pos["tag"])
+            payload = self.broker.order_payload(contract, "SELL", qty, pos["product"], otype, price, tag=pos["tag"])
             attempt = int(pos.get("exit_attempt", 0))
             attempt_key = f"EXIT:{attempt}"
             intent_id = None

@@ -86,12 +86,13 @@ class InstrumentMasterIndex:
             if not isinstance(row, dict):
                 continue
 
-            token = str(row.get("token") or "").strip()
-            symbol = str(row.get("symbol") or "").strip()
-            exchange = str(row.get("exch_seg") or "").strip().upper()
+            token = str(row.get("instrument_token") or row.get("token") or row.get("pSymbol") or "").strip()
+            symbol = str(row.get("trading_symbol") or row.get("tradingsymbol") or row.get("symbol") or row.get("pTrdSymbol") or "").strip()
+            exchange = str(row.get("exchange_segment") or row.get("exch_seg") or row.get("pExchSeg") or "").strip().lower()
 
-            if not token or not symbol or exchange not in {"NFO", "BFO"}:
+            if not token or not symbol or exchange not in {"nse_fo", "bse_fo"}:
                 continue
+
 
             try:
                 lot_size = _strict_int(row.get("lotsize"), "master.lotsize")
@@ -149,21 +150,23 @@ class AngelOneReadOnlySnapshotAdapter:
         if not isinstance(row, dict):
             raise BrokerSafetyError("Malformed position row")
 
-        exchange = _required_text(row, "exchange").upper()
-        token = _required_text(row, "symboltoken")
-        symbol = _required_text(row, "tradingsymbol", "symbol")
+        exchange = _required_text(row, "exchange_segment", "exSeg", "exchange").lower()
+        token = _required_text(row, "instrument_token", "tok", "symboltoken")
+        symbol = _required_text(row, "trading_symbol", "trdSym", "tradingsymbol", "symbol")
 
         contract = self.master.resolve(exchange, token, symbol)
 
-        qty = _strict_int(row.get("netqty"), "position.netqty")
+        raw_net = row.get("netqty")
+        if raw_net is None and ("flBuyQty" in row or "flSellQty" in row):
+            raw_net = _strict_int(row.get("flBuyQty", 0), "position.flBuyQty") - _strict_int(row.get("flSellQty", 0), "position.flSellQty")
+        qty = _strict_int(raw_net, "position.netqty")
 
         if qty == 0:
             average = 0.0
         else:
-            average = _strict_float(
-                row.get(self.average_price_field),
-                f"position.{self.average_price_field}",
-            )
+            avg_raw = row.get(self.average_price_field) if row.get(self.average_price_field) is not None else row.get("avgPrc")
+            average = _strict_float(avg_raw, "position.average_price")
+
 
         return {
             "contract": contract,
@@ -177,17 +180,18 @@ class AngelOneReadOnlySnapshotAdapter:
         if not isinstance(row, dict):
             raise BrokerSafetyError("Malformed order row")
 
-        exchange = _required_text(row, "exchange").upper()
-        token = _required_text(row, "symboltoken")
-        symbol = _required_text(row, "symbol", "tradingsymbol")
+        exchange = _required_text(row, "exchange_segment", "exSeg", "exchange").lower()
+        token = _required_text(row, "instrument_token", "tok", "symboltoken")
+        symbol = _required_text(row, "trading_symbol", "trdSym", "symbol", "tradingsymbol")
 
-        side = _required_text(row, "side").upper()
+        raw_side = _required_text(row, "side", "trantype", "transaction_type").upper()
+        side = {"B": "BUY", "S": "SELL"}.get(raw_side, raw_side)
         if side not in {"BUY", "SELL"}:
             raise BrokerSafetyError("Unknown broker order side")
 
-        order_type = str(row.get("order_type") or "").strip().upper()
-        variety = str(row.get("variety") or "").strip().upper()
-        raw_status = str(row.get("status") or "").strip().lower()
+        order_type = str(row.get("order_type") or row.get("prcTp") or "").strip().upper()
+        variety = str(row.get("variety") or ("STOPLOSS" if order_type in {"SL", "SL-M"} else "NORMAL")).strip().upper()
+        raw_status = str(row.get("status") or row.get("ordSt") or "").strip().lower()
 
         known_statuses = {
             "open",
@@ -202,11 +206,11 @@ class AngelOneReadOnlySnapshotAdapter:
 
         status = raw_status if raw_status in known_statuses else "unknown"
 
-        order_id = _required_text(row, "order_id")
-        quantity = _strict_int(row.get("quantity"), "order.quantity")
-        filled = _strict_int(row.get("filled", 0), "order.filled")
+        order_id = _required_text(row, "order_id", "nOrdNo")
+        quantity = _strict_int(row.get("quantity") if row.get("quantity") is not None else row.get("qty"), "order.quantity")
+        filled = _strict_int(row.get("filled") if row.get("filled") is not None else row.get("fldQty", 0), "order.filled")
         trigger = _strict_float(
-            row.get("trigger", 0),
+            row.get("trigger") if row.get("trigger") is not None else row.get("trgPrc", 0),
             "order.trigger",
             allow_zero=True,
         )
@@ -266,13 +270,13 @@ class AngelOneReadOnlySnapshotAdapter:
             positions = tuple(
                 self._normalise_position(row)
                 for row in raw_positions
-                if str(row.get("exchange") or "").upper() in {"NFO", "BFO"}
+                if str(row.get("exSeg") or row.get("exchange_segment") or row.get("exchange") or "").strip().lower() in {"nse_fo", "bse_fo"}
             )
-    
+
             orders = tuple(
                 self._normalise_order(row)
                 for row in raw_orders
-                if str(row.get("exchange") or "").upper() in {"NFO", "BFO"}
+                if str(row.get("exSeg") or row.get("exchange_segment") or row.get("exchange") or "").strip().lower() in {"nse_fo", "bse_fo"}
             )
     
             return BrokerSnapshot(
