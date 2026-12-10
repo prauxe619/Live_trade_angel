@@ -16,6 +16,7 @@ import json
 import logging
 import math
 import os
+import re
 import threading
 import time
 import urllib.request
@@ -28,6 +29,11 @@ TICK = 0.05
 DERIVATIVE_SEGMENTS = {"nse_fo", "bse_fo"}
 TARGET_MASTER_FILES = ("nse_fo.csv", "bse_fo.csv")
 
+_MONTH_CODE_MAP = {
+    "1": 1, "2": 2, "3": 3, "4": 4, "5": 5, "6": 6,
+    "7": 7, "8": 8, "9": 9, "O": 10, "N": 11, "D": 12,
+}
+
 
 class BrokerSafetyError(RuntimeError):
     pass
@@ -35,51 +41,6 @@ class BrokerSafetyError(RuntimeError):
 
 class OrderOutcomeUnknown(BrokerSafetyError):
     """Request may or may not have reached the exchange. Reconcile before doing anything else."""
-
-import re
-
-_MONTH_CODE_MAP = {
-    "1": 1, "2": 2, "3": 3, "4": 4, "5": 5, "6": 6,
-    "7": 7, "8": 8, "9": 9, "O": 10, "N": 11, "D": 12,
-}
-
-
-def _extract_row_expiry_yyyymmdd(row: dict, underlying: str) -> str | None:
-    # 1. Try explicit expiry fields if they parse to a modern date
-    for k in ("expiry", "pExpiryDate", "lExpiryDate"):
-        ymd = _parse_expiry_to_yyyymmdd(row.get(k))
-        if ymd and ymd >= "20200101":
-            return ymd
-
-    # 2. Parse DDMMMYY from pScripRefKey (e.g. NIFTY22DEC2621250.00PE)
-    ref_key = str(row.get("pScripRefKey") or "").strip().upper()
-    sym = str(underlying or "").strip().upper()
-    if ref_key:
-        m = re.search(rf"^{re.escape(sym)}(\d{{2}})([A-Z]{{3}})(\d{{2}})", ref_key)
-        if not m:
-            m = re.search(r"(\d{2})([A-Z]{3})(\d{2})", ref_key)
-        if m:
-            try:
-                dt = datetime.strptime(f"{m.group(1)}{m.group(2)}{m.group(3)}", "%d%b%y")
-                return dt.strftime("%Y%m%d")
-            except ValueError:
-                pass
-
-    # 3. Parse YY + M + DD from pTrdSymbol (e.g. NIFTY26D2221250PE)
-    trd_sym = str(row.get("pTrdSymbol") or row.get("trading_symbol") or "").strip().upper()
-    if trd_sym:
-        m = re.search(rf"^{re.escape(sym)}(\d{{2}})([1-9OND])(\d{{2}})", trd_sym)
-        if m:
-            yy = 2000 + int(m.group(1))
-            mm = _MONTH_CODE_MAP.get(m.group(2))
-            dd = int(m.group(3))
-            if mm:
-                try:
-                    return datetime(yy, mm, dd).strftime("%Y%m%d")
-                except ValueError:
-                    pass
-
-    return None
 
 
 def tick(price: float) -> float:
@@ -108,7 +69,6 @@ def _parse_expiry_to_yyyymmdd(val: object) -> str | None:
     s = str(val).strip().upper()
     if not s:
         return None
-    # Epoch seconds (10+ digits)
     if s.isdigit() and len(s) >= 9:
         try:
             dt = datetime.fromtimestamp(int(s), tz=ZoneInfo("Asia/Kolkata"))
@@ -131,6 +91,41 @@ def _parse_expiry_to_yyyymmdd(val: object) -> str | None:
             return datetime.strptime(s, fmt).strftime("%Y%m%d")
         except ValueError:
             continue
+    return None
+
+
+def _extract_row_expiry_yyyymmdd(row: dict, underlying: str) -> str | None:
+    for k in ("expiry", "pExpiryDate", "lExpiryDate"):
+        ymd = _parse_expiry_to_yyyymmdd(row.get(k))
+        if ymd and ymd >= "20200101":
+            return ymd
+
+    sym = str(underlying or "").strip().upper()
+    ref_key = str(row.get("pScripRefKey") or "").strip().upper()
+    if ref_key:
+        m = re.search(rf"^{re.escape(sym)}(\d{{2}})([A-Z]{{3}})(\d{{2}})", ref_key)
+        if not m:
+            m = re.search(r"(\d{2})([A-Z]{3})(\d{2})", ref_key)
+        if m:
+            try:
+                dt = datetime.strptime(f"{m.group(1)}{m.group(2)}{m.group(3)}", "%d%b%y")
+                return dt.strftime("%Y%m%d")
+            except ValueError:
+                pass
+
+    trd_sym = str(row.get("pTrdSymbol") or row.get("trading_symbol") or "").strip().upper()
+    if trd_sym:
+        m = re.search(rf"^{re.escape(sym)}(\d{{2}})([1-9OND])(\d{{2}})", trd_sym)
+        if m:
+            yy = 2000 + int(m.group(1))
+            mm = _MONTH_CODE_MAP.get(m.group(2))
+            dd = int(m.group(3))
+            if mm:
+                try:
+                    return datetime(yy, mm, dd).strftime("%Y%m%d")
+                except ValueError:
+                    pass
+
     return None
 
 
@@ -399,7 +394,7 @@ class AngelOneBroker:
             raise BrokerSafetyError("option_type must be CE or PE")
 
         want_exp_str = engine_expiry_to_master(expiry)
-        want_exp_ymd = _parse_expiry_to_yyyymmdd(expiry)
+        want_exp_ymd = _parse_expiry_to_yyyymmdd(want_exp_str)
 
         if p.suffix.lower() == ".csv":
             with p.open("r", encoding="utf-8", newline="") as f:
@@ -419,16 +414,8 @@ class AngelOneBroker:
             if name != underlying.strip().upper():
                 continue
 
-            exp_raw = str(r.get("expiry") or r.get("pExpiryDate") or r.get("lExpiryDate") or "").strip().upper()
             exp_ymd = _extract_row_expiry_yyyymmdd(r, underlying)
-            exp_master = _parse_expiry_to_yyyymmdd(want_exp_str)
-            if not (exp_ymd and exp_master and exp_ymd == exp_master):
-                continue
-
-            exp_ok = bool(exp_ymd and exp_master and exp_ymd == exp_master) or (
-                exp_raw.replace("-", "") == want_exp_str
-            )
-            if not exp_ok:
+            if not (exp_ymd and want_exp_ymd and exp_ymd == want_exp_ymd):
                 continue
 
             strike_raw = r.get("dStrikePrice")
@@ -558,21 +545,19 @@ class AngelOneBroker:
     def modify_order(
         self,
         order_id: str,
-        contract: dict,
+        contract: dict | None = None,
         *,
-        variety: str,
-        order_type: str,
-        product: str,
-        quantity: int,
-        price: float,
+        variety: str = "STOPLOSS",
+        order_type: str = "SL",
+        product: str = "MIS",
+        quantity: int = 0,
+        price: float = 0.0,
         trigger_price: float = 0.0,
         tag: str = "",
     ) -> bool:
         _require_gates(True)
         if not order_id:
             raise BrokerSafetyError("modify_order requires an order ID")
-        if not isinstance(contract, dict):
-            raise BrokerSafetyError("modify_order requires a valid contract")
 
         type_map = {
             "MARKET": "MKT", "MKT": "MKT",
@@ -581,32 +566,30 @@ class AngelOneBroker:
             "STOPLOSS_MARKET": "SL-M", "SL-M": "SL-M",
         }
         otype = type_map.get(str(order_type).upper(), "SL")
-        prod_map = {"INTRADAY": "MIS", "MIS": "MIS", "CARRYFORWARD": "NRML", "NRML": "NRML"}
-        prod = prod_map.get(str(product).upper(), "MIS")
 
+        # kotakneoapi==3.0.13 modify_order signature:
+        # (order_id, price, order_type, quantity, validity, trigger_price='0', disclosed_quantity='0', amo='NO')
         params = {
             "order_id": str(order_id),
-            "exchange_segment": str(contract["exchange"]).lower(),
-            "product": prod,
-            "price": str(tick(price)),
+            "price": str(tick(price)) if otype in ("L", "SL") and price > 0 else "0",
             "order_type": otype,
             "quantity": str(int(quantity)),
             "validity": "DAY",
-            "trading_symbol": contract["tradingsymbol"],
-            "trigger_price": str(tick(trigger_price)) if trigger_price else "0",
+            "trigger_price": str(tick(trigger_price)) if otype in ("SL", "SL-M") and trigger_price > 0 else "0",
+            "disclosed_quantity": "0",
+            "amo": "NO",
         }
-        if tag:
-            params["tag"] = str(tag)[:20]
 
         with self._order_book_lock:
             self.invalidate_order_book_cache()
             try:
                 res = self._call("modify_order", **params, retry_on_token_error=False)
                 if isinstance(res, dict):
-                    return (
-                        str(res.get("stat") or "").upper() != "NOT_OK"
-                        and bool(res.get("nOrdNo") or res.get("order_id") or res.get("stat") == "Ok")
-                    )
+                    stat_up = str(res.get("stat") or "").strip().upper()
+                    if stat_up in {"NOT_OK", "REJECTED", "ERROR"}:
+                        log.error("modify_order rejected for order %s: %r", order_id, res)
+                        return False
+                    return bool(res.get("nOrdNo") or res.get("order_id") or stat_up == "OK")
                 return bool(res)
             except Exception as exc:
                 log.error("modify_order failed for order %s: %s", order_id, exc)
@@ -621,9 +604,9 @@ class AngelOneBroker:
         with self._order_book_lock:
             self.invalidate_order_book_cache()
             try:
-                res = self._call("cancel_order", order_id=str(order_id), retry_on_token_error=False)
+                res = self._call("cancel_order", order_id=str(order_id), amo="NO", retry_on_token_error=False)
                 if isinstance(res, dict):
-                    return str(res.get("stat") or "").upper() != "NOT_OK"
+                    return str(res.get("stat") or "").strip().upper() not in {"NOT_OK", "REJECTED", "ERROR"}
                 return bool(res)
             except Exception as exc:
                 log.error("cancel_order failed for order %s: %s", order_id, exc)
@@ -703,15 +686,31 @@ class AngelOneBroker:
 
         if not isinstance(data, list) or any(not isinstance(row, dict) for row in data):
             raise BrokerSafetyError("positions response is not a valid list of dicts")
-        return data
+
+        normalized_rows = []
+        for raw in data:
+            row = dict(raw)
+            buy_qty = _num(row.get("flBuyQty"), int, 0) + _num(row.get("cfBuyQty"), int, 0)
+            sell_qty = _num(row.get("flSellQty"), int, 0) + _num(row.get("cfSellQty"), int, 0)
+            net_qty = _num(row.get("netqty"), int, buy_qty - sell_qty) if "netqty" in row else (buy_qty - sell_qty)
+            row.setdefault("netqty", str(net_qty))
+            row.setdefault("net_qty", net_qty)
+            row.setdefault("tradingsymbol", str(row.get("trdSym") or row.get("trading_symbol") or ""))
+            row.setdefault("symboltoken", str(row.get("tok") or row.get("instrument_token") or ""))
+            row.setdefault("exchange", str(row.get("exSeg") or row.get("exchange_segment") or "").lower())
+            row.setdefault("product", str(row.get("prod") or row.get("product") or "").upper())
+            normalized_rows.append(row)
+        return normalized_rows
 
     @staticmethod
     def _normalise(row: dict) -> dict:
         quantity = _num(row.get("qty") or row.get("quantity") or row.get("orderqty"), int, 0)
         filled = _num(row.get("fldQty") or row.get("filledshares") or row.get("filled"), int, 0)
-        raw_side = str(row.get("trantype") or row.get("transaction_type") or row.get("transactiontype") or "").upper()
-        side = {"B": "BUY", "S": "SELL"}.get(raw_side, raw_side)
-        raw_type = str(row.get("prcTp") or row.get("order_type") or row.get("ordertype") or "").upper()
+        raw_side = str(
+            row.get("trnsTp") or row.get("trantype") or row.get("transaction_type") or row.get("transactiontype") or ""
+        ).strip().upper()
+        side = {"B": "BUY", "S": "SELL", "BUY": "BUY", "SELL": "SELL"}.get(raw_side, raw_side)
+        raw_type = str(row.get("prcTp") or row.get("order_type") or row.get("ordertype") or "").strip().upper()
         type_norm = {
             "L": "LIMIT",
             "SL": "STOPLOSS_LIMIT",
@@ -720,6 +719,9 @@ class AngelOneBroker:
         }.get(raw_type, raw_type)
         trig = _num(row.get("trgPrc") or row.get("trigger_price") or row.get("triggerprice"), float, 0.0)
         variety = "STOPLOSS" if (raw_type in {"SL", "SL-M"} or trig > 0) else str(row.get("variety") or "NORMAL").upper()
+        rej = str(row.get("rejRsn") or row.get("text") or "").strip()
+        if rej == "--":
+            rej = ""
         return {
             "order_id": str(row.get("nOrdNo") or row.get("order_id") or row.get("orderid") or ""),
             "status": norm_status(row.get("ordSt") or row.get("orderstatus") or row.get("status")),
@@ -733,7 +735,7 @@ class AngelOneBroker:
             "symboltoken": str(row.get("tok") or row.get("instrument_token") or row.get("symboltoken") or ""),
             "exchange": str(row.get("exSeg") or row.get("exchange_segment") or row.get("exchange") or "").lower(),
             "product": str(row.get("prod") or row.get("product") or row.get("producttype") or "").upper(),
-            "text": str(row.get("rejRsn") or row.get("text") or ""),
+            "text": rej,
             "variety": variety,
             "order_type": type_norm,
             "trigger": trig,
@@ -773,13 +775,14 @@ class AngelOneBroker:
         ltp = _num(row.get("ltp") or row.get("last_traded_price"), float, 0.0)
         if not math.isfinite(ltp) or ltp <= 0:
             raise BrokerSafetyError("Kotak Neo returned invalid option LTP")
+        feed_ts = row.get("lstup_time") or row.get("ltt") or row.get("exchFeedTime")
         return {
             "ltp": ltp,
             "requested_at_epoch": requested_at,
             "received_at_epoch": received_at,
             "request_latency_s": received_at - requested_at,
-            "exchange_feed_time": row.get("ltt") or row.get("exchFeedTime"),
-            "exchange_trade_time": row.get("ltt") or row.get("exchTradeTime"),
+            "exchange_feed_time": feed_ts,
+            "exchange_trade_time": feed_ts,
             "symbol": contract["tradingsymbol"],
             "symboltoken": contract["symboltoken"],
         }
@@ -805,15 +808,22 @@ class AngelOneBroker:
         if not math.isfinite(ltp) or ltp <= 0:
             raise BrokerSafetyError("Invalid LTP in Kotak Neo quote")
 
+        depth = row.get("depth") if isinstance(row.get("depth"), dict) else {}
+        buy_levels = depth.get("buy") if isinstance(depth.get("buy"), list) else []
+        sell_levels = depth.get("sell") if isinstance(depth.get("sell"), list) else []
+        top_bid = _num(buy_levels[0].get("price"), float, 0.0) if buy_levels and isinstance(buy_levels[0], dict) else 0.0
+        top_ask = _num(sell_levels[0].get("price"), float, 0.0) if sell_levels and isinstance(sell_levels[0], dict) else 0.0
+        feed_ts = row.get("lstup_time") or row.get("ltt") or datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%H:%M:%S")
+
         return {
             "ltp": ltp,
-            "bid": _num(row.get("buy_price") or row.get("bidPrice"), float, 0.0),
-            "ask": _num(row.get("sell_price") or row.get("askPrice"), float, 0.0),
+            "bid": top_bid or _num(row.get("buy_price") or row.get("bidPrice"), float, 0.0),
+            "ask": top_ask or _num(row.get("sell_price") or row.get("askPrice"), float, 0.0),
             "requested_at_epoch": requested_at,
             "received_at_epoch": received_at,
             "request_latency_s": received_at - requested_at,
-            "exchange_feed_time": row.get("ltt") or datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%H:%M:%S"),
-            "exchange_trade_time": row.get("ltt"),
+            "exchange_feed_time": feed_ts,
+            "exchange_trade_time": feed_ts,
             "feed_age_s": received_at - requested_at,
             "symbol": symbol,
             "symboltoken": token,
@@ -824,7 +834,11 @@ class AngelOneBroker:
         res = self._call("limits")
         if isinstance(res, dict):
             data = res.get("data") if isinstance(res.get("data"), dict) else res
-            cash = _num(data.get("NetMarginAvailable") or data.get("availablecash") or data.get("net"), float, 0.0)
+            cash = _num(
+                data.get("Net") or data.get("NetMarginAvailable") or data.get("availablecash") or data.get("net"),
+                float,
+                -1.0,
+            )
             if math.isfinite(cash) and cash >= 0:
                 return cash
         raise BrokerSafetyError("Could not read available funds from Kotak Neo")
